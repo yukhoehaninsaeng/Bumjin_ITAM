@@ -8,13 +8,17 @@ class ActiveEmployeeMiddleware:
         self.get_response = get_response
 
     def __call__(self, request):
-        if (
-            request.user.is_authenticated
-            and Employee.objects.filter(user=request.user)
-            .filter(Q(active=False) | Q(company__active=False))
-            .exists()
-        ):
-            logout(request)
+        if request.user.is_authenticated:
+            emp = (
+                Employee.objects.filter(user=request.user)
+                .select_related("company", "organization")
+                .first()
+            )
+            if emp is not None and (not emp.active or not emp.company.active):
+                logout(request)
+                emp = None
+            else:
+                request.user._employee_cache = emp
         from zoneinfo import ZoneInfo
         from django.utils import timezone
         from .runtime_settings import display_timezone

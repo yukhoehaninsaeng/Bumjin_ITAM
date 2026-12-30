@@ -4,16 +4,56 @@ import ssl
 from datetime import timedelta
 from django.contrib.auth.backends import ModelBackend
 from django.contrib.auth import get_user_model
+from django.core import signing
 from django.db import transaction
 from django.utils import timezone
-from rest_framework.authentication import SessionAuthentication
+from rest_framework.authentication import BaseAuthentication, SessionAuthentication
+from rest_framework.exceptions import AuthenticationFailed
+from . import policies
 from .models import Employee, LoginAttempt
 from .ldap_department import config
+
+
+DESKTOP_NOTIFIER_SALT = "bumjin-desktop-notifier-v1"
+
+
+def create_desktop_notifier_token(user, area):
+    if area not in ("portal", "admin"):
+        raise ValueError("Invalid area")
+    return signing.dumps({"uid": user.pk, "area": area}, salt=DESKTOP_NOTIFIER_SALT)
 
 
 class ApiSessionAuthentication(SessionAuthentication):
     def authenticate_header(self, request):
         return "Session"
+
+
+class DesktopNotifierTokenAuthentication(BaseAuthentication):
+    def authenticate(self, request):
+        token = (request.META.get("HTTP_X_DESKTOP_TOKEN") or "").strip()
+        if not token:
+            return None
+        try:
+            payload = signing.loads(token, salt=DESKTOP_NOTIFIER_SALT)
+        except signing.BadSignature:
+            raise AuthenticationFailed("PC 알림 토큰이 유효하지 않습니다.")
+        uid = payload.get("uid")
+        area = payload.get("area")
+        if not uid or area not in ("portal", "admin"):
+            raise AuthenticationFailed("PC 알림 토큰 형식이 올바르지 않습니다.")
+        if not request.path.startswith(f"/api/v1/{area}/"):
+            raise AuthenticationFailed("해당 영역에 대한 PC 알림 권한이 없습니다.")
+        user = get_user_model().objects.filter(pk=uid, is_active=True).first()
+        if not user:
+            raise AuthenticationFailed("비활성화되었거나 존재하지 않는 사용자입니다.")
+        if area == "portal" and not policies.employee_for(user):
+            raise AuthenticationFailed("비활성화된 임직원 계정입니다.")
+        if area == "admin" and not policies.is_manager(user) and not user.is_superuser:
+            raise AuthenticationFailed("운영자 권한이 없습니다.")
+        return (user, token)
+
+    def authenticate_header(self, request):
+        return "X-Desktop-Token"
 
 
 class LocalBackend(ModelBackend):
@@ -47,13 +87,21 @@ class DirectoryBackend(ModelBackend):
 
         connections = []
         try:
-            tls = ldap3.Tls(
-                validate=ssl.CERT_REQUIRED, ca_certs_file=config("LDAP_CA_FILE") or None
+            port = int(config("LDAP_PORT", "636"))
+            use_ssl = port != 389
+            verify = config("LDAP_TLS_VERIFY", "1") != "0"
+            tls = (
+                ldap3.Tls(
+                    validate=ssl.CERT_REQUIRED if verify else ssl.CERT_NONE,
+                    ca_certs_file=config("LDAP_CA_FILE") or None,
+                )
+                if use_ssl
+                else None
             )
             server = ldap3.Server(
                 config("LDAP_HOST"),
-                port=int(config("LDAP_PORT", "636")),
-                use_ssl=True,
+                port=port,
+                use_ssl=use_ssl,
                 tls=tls,
                 connect_timeout=10,
             )

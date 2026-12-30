@@ -27,6 +27,9 @@
     static markup() {
       return `<fieldset class="formSection"><legend>사진 · 파일 첨부 <span class="muted">선택</span></legend><div class="uploadDrop" tabindex="0"><b>사진이나 파일을 끌어놓으세요</b><p>오류 화면을 복사한 뒤 요청 내용 또는 이 영역에서<br><strong>Ctrl+V / ⌘+V</strong>로 붙여넣을 수 있어요.</p><button type="button" class="secondary chooseFiles">사진 · 파일 선택</button><input class="fileInput" type="file" multiple accept=".png,.jpg,.jpeg,.webp,.pdf,.txt,.csv,.xlsx,.docx" hidden><small class="muted">최대 5개 · 파일당 20MB · PNG/JPG/WEBP, PDF/TXT/CSV/Word/Excel</small></div><p class="uploadErrors" role="alert"></p><p class="fileCount muted" aria-live="polite">첨부 0 / 5</p><div class="fileCards"></div></fieldset>`;
     }
+    static chatMarkup() {
+      return `<div class="chatUploadBox"><div class="uploadDrop chatUploadDrop"><button type="button" class="secondary chooseFiles">📷 이미지 · 파일 첨부</button><input class="fileInput" type="file" multiple accept=".png,.jpg,.jpeg,.webp,.pdf,.txt,.csv,.xlsx,.docx" hidden><span class="fileCount muted" aria-live="polite">첨부 0 / 5</span><small class="muted">채팅 입력창에서 Ctrl+V로 캡처 이미지를 붙여넣거나 파일을 끌어놓으세요.</small></div><p class="uploadErrors" role="alert"></p><div class="fileCards chatFileCards"></div></div>`;
+    }
     constructor(form, call) {
       this.form = form;
       this.call = call;
@@ -84,7 +87,9 @@
           !this.drop.contains(e.target)
         ) {
           e.preventDefault();
-          this.error("파일을 첨부 영역 안에 놓아주세요.");
+          if (e.type === "drop" && e.dataTransfer?.files?.length) {
+            this.add(Array.from(e.dataTransfer.files));
+          }
         }
       };
       form.addEventListener("dragover", this.preventNavigation);

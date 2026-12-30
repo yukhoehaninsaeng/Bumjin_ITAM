@@ -1,18 +1,27 @@
 from datetime import timedelta
+import io
+import json
 from pathlib import Path
+import zipfile
 from django.db import transaction
-from django.db.models import Count, Q
+from django.db.models import Count, Prefetch, Q
 from django.http import FileResponse, HttpResponse
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from rest_framework import status
-from rest_framework.decorators import api_view
+from rest_framework.decorators import api_view, authentication_classes
 from rest_framework.exceptions import NotFound, PermissionDenied, ValidationError
 from rest_framework.response import Response
 from rest_framework.views import exception_handler as drf_exception_handler
 from . import policies, serializers, services
+from .auth import (
+    ApiSessionAuthentication,
+    DesktopNotifierTokenAuthentication,
+    create_desktop_notifier_token,
+)
 from .models import (
     Asset,
+    AssetAssignment,
     Attachment,
     AuditEvent,
     Employee,
@@ -24,7 +33,16 @@ from .models import (
 )
 from .uploads import MAX_FILES, validate_upload
 from .transactions import read_snapshot
-from .runtime_settings import display_timezone
+from .runtime_settings import (
+    display_timezone,
+    resolve_ticket_category,
+    resolve_ticket_priority,
+    resolve_ticket_type,
+    ticket_categories,
+    ticket_numbering,
+    ticket_priorities,
+    ticket_types,
+)
 from .ldap_department import sync_state
 
 
@@ -63,15 +81,56 @@ def file_json(file):
     }
 
 
-def ticket_json(ticket, *, detail=False, portal=False, as_of=None):
+def ticket_notice_text(action, data, actor):
+    if action == "ticket.claimed":
+        return f"담당자가 {actor or '담당자'}님으로 배정되어 처리를 시작합니다."
+    after = (data or {}).get("after")
+    before = (data or {}).get("before")
+    if after == "RESOLVED":
+        return "해당 문의가 처리 완료(해결)되었습니다. 해결 내용을 확인하신 뒤 해결 확인을 진행하면 티켓이 종료됩니다."
+    if after == "CLOSED":
+        return "해당 문의가 해결되어 티켓이 종료됩니다."
+    if after == "WAITING_REQUESTER":
+        return "담당자가 요청자에게 추가 확인을 요청했습니다. 아래 채팅창에 답변이나 화면 캡처를 남겨주세요."
+    if after == "WAITING_VENDOR":
+        return "외부 업체 확인 대기 상태로 변경되었습니다."
+    if after == "CANCELLED":
+        return "해당 문의가 취소되어 티켓이 종료됩니다."
+    if after == "IN_PROGRESS":
+        return (
+            "문의 처리가 다시 재개되었습니다."
+            if before in ("RESOLVED", "CLOSED")
+            else "담당자가 문의 처리를 진행하고 있습니다."
+        )
+    return "문의 처리 상태가 변경되었습니다."
+
+
+def ticket_json(ticket, *, detail=False, portal=False, as_of=None, viewer=None):
+    cat_info = resolve_ticket_category(ticket.category) or {
+        "code": ticket.category,
+        "name": ticket.category,
+    }
+    type_info = resolve_ticket_type(ticket.type) or {
+        "code": ticket.type,
+        "name": ticket.type,
+    }
+    priority_info = resolve_ticket_priority(ticket.priority) or {
+        "code": ticket.priority,
+        "name": ticket.priority,
+    }
     result = {
         "id": str(ticket.id),
         "number": ticket.number,
         "title": ticket.title,
+        "category": ticket.category,
+        "category_code": cat_info["code"],
+        "category_label": cat_info["name"],
+        "type": ticket.type,
+        "type_label": type_info["name"],
         "status": ticket.status,
         "status_label": ticket.get_status_display(),
         "priority": ticket.priority,
-        "priority_label": ticket.get_priority_display(),
+        "priority_label": priority_info["name"],
         "requester": ticket.requester_snapshot,
         "team": ticket.team.name,
         "assignee": services.actor_name(ticket.assignee) if ticket.assignee_id else "미배정",
@@ -83,9 +142,28 @@ def ticket_json(ticket, *, detail=False, portal=False, as_of=None):
         "version": ticket.version,
     }
     if detail:
-        messages = ticket.messages.select_related("author")
+        messages = ticket.messages.select_related("author").prefetch_related("attachments")
         if portal:
             messages = messages.filter(internal=False)
+        requester_user_id = ticket.requester.user_id
+        notices = []
+        for e in ticket.events.select_related("actor"):
+            if e.action in ("ticket.claimed", "ticket.transitioned"):
+                actor = services.actor_name(e.actor) if e.actor_id else "시스템"
+                notices.append(
+                    {
+                        "id": f"notice-{e.id}",
+                        "kind": "claimed" if e.action == "ticket.claimed" else "transition",
+                        "status": (
+                            "IN_PROGRESS"
+                            if e.action == "ticket.claimed"
+                            else (e.data or {}).get("after", "")
+                        ),
+                        "actor": actor,
+                        "text": ticket_notice_text(e.action, e.data, actor),
+                        "created_at": e.created_at.isoformat(),
+                    }
+                )
         result.update(
             body=ticket.body,
             type=ticket.type,
@@ -95,12 +173,27 @@ def ticket_json(ticket, *, detail=False, portal=False, as_of=None):
                     "id": str(m.id),
                     "body": m.body,
                     "author": services.actor_name(m.author),
+                    "author_role": (
+                        "requester"
+                        if requester_user_id and m.author_id == requester_user_id
+                        else "agent"
+                    ),
+                    "author_role_label": (
+                        "문의자"
+                        if requester_user_id and m.author_id == requester_user_id
+                        else "IT 담당자"
+                    ),
+                    "is_mine": bool(viewer and m.author_id == viewer.pk),
                     "created_at": m.created_at.isoformat(),
+                    "attachments": [file_json(f) for f in m.attachments.all()],
                     **({} if portal else {"internal": m.internal}),
                 }
                 for m in messages
             ],
-            attachments=[file_json(f) for f in ticket.attachments.all()],
+            notices=notices,
+            attachments=[
+                file_json(f) for f in ticket.attachments.filter(message__isnull=True)
+            ],
         )
         assets = (
             policies.assets_visible(ticket.requester.user, portal=True)
@@ -116,6 +209,76 @@ def ticket_json(ticket, *, detail=False, portal=False, as_of=None):
                 {"action": e.action, "created_at": e.created_at.isoformat(), "data": e.data}
                 for e in ticket.events.all()
             ]
+            result["subtasks"] = [
+                {
+                    "id": str(st.id),
+                    "title": st.title,
+                    "description": st.description,
+                    "status": st.status,
+                    "status_label": st.get_status_display(),
+                    "team": st.team.name if st.team_id else None,
+                    "team_id": str(st.team_id) if st.team_id else None,
+                    "assignee": services.actor_name(st.assignee) if st.assignee_id else "미배정",
+                    "assignee_id": st.assignee_id,
+                    "sort_order": st.sort_order,
+                    "completed_at": st.completed_at.isoformat() if st.completed_at else None,
+                }
+                for st in ticket.subtasks.select_related("team", "assignee").all()
+            ]
+            result["linked_problems"] = [
+                {
+                    "id": str(p.id),
+                    "problem_number": p.problem_number,
+                    "title": p.title,
+                    "status": p.status,
+                    "status_label": p.get_status_display(),
+                }
+                for p in ticket.problems.all()
+            ]
+            result["linked_changes"] = [
+                {
+                    "id": str(c.id),
+                    "change_number": c.change_number,
+                    "title": c.title,
+                    "status": c.status,
+                    "status_label": c.get_status_display(),
+                }
+                for c in ticket.change_requests.all()
+            ]
+            result["kb_articles"] = [
+                {
+                    "id": str(a.id),
+                    "title": a.title,
+                    "status": a.status,
+                    "status_label": a.get_status_display(),
+                }
+                for a in ticket.kb_articles.all()
+            ]
+        result["catalog_item"] = (
+            {
+                "id": str(ticket.catalog_item.id),
+                "code": ticket.catalog_item.code,
+                "name": ticket.catalog_item.name,
+                "form_schema": ticket.catalog_item.form_schema,
+            }
+            if ticket.catalog_item_id
+            else None
+        )
+        result["catalog_data"] = ticket.catalog_data or {}
+        result["approvals"] = [
+            {
+                "id": str(ap.id),
+                "step_order": ap.step_order,
+                "step_name": ap.step_name,
+                "approver_role": ap.approver_role,
+                "status": ap.status,
+                "status_label": ap.get_status_display(),
+                "decided_by": services.actor_name(ap.decided_by) if ap.decided_by_id else None,
+                "decided_at": ap.decided_at.isoformat() if ap.decided_at else None,
+                "comment": ap.comment,
+            }
+            for ap in ticket.approvals.select_related("decided_by").all()
+        ]
     return result
 
 
@@ -132,9 +295,12 @@ def asset_grade(asset):
 
 
 def asset_json(asset):
-    assignment = (
-        asset.assignments.filter(returned_at__isnull=True).select_related("employee").first()
-    )
+    if hasattr(asset, "active_assignments"):
+        assignment = asset.active_assignments[0] if asset.active_assignments else None
+    else:
+        assignment = (
+            asset.assignments.filter(returned_at__isnull=True).select_related("employee").first()
+        )
     return {
         "id": str(asset.id),
         "number": asset.number,
@@ -191,9 +357,39 @@ def paginate(request, qs, render):
     )
 
 
+DEFAULT_COMPANY_ORDER = ["BJE", "BJC", "BJM", "BJIA", "BJV", "BEI", "BJAM", "HBJ", "기타"]
+
+
+def ensure_default_companies():
+    from .models import Company, DEFAULT_COMPANIES
+
+    existing = set(Company.objects.values_list("code", flat=True))
+    missing = [
+        Company(code=code, name=name, active=True)
+        for code, name in DEFAULT_COMPANIES
+        if code not in existing
+    ]
+    if missing:
+        Company.objects.bulk_create(missing, ignore_conflicts=True)
+
+
+def _company_sort_key(code):
+    try:
+        return (0, DEFAULT_COMPANY_ORDER.index(code), code)
+    except ValueError:
+        return (1, 999, code)
+
+
 @api_view(["GET"])
 def me(request):
+    from .models import Company
+
+    ensure_default_companies()
     employee = policies.employee_for(request.user)
+    all_companies = sorted(
+        Company.objects.filter(active=True).values("id", "code", "name"),
+        key=lambda c: _company_sort_key(c["code"]),
+    )
     return Response(
         {
             "data": {
@@ -203,6 +399,12 @@ def me(request):
                 "manager": policies.is_manager(request.user),
                 "employee_id": str(employee.id) if employee else None,
                 "roles": list(request.user.role_grants.values_list("role", flat=True).distinct()),
+                "companies": [{"id": str(c["id"]), "code": c["code"], "name": c["name"]} for c in all_companies],
+                "default_companies": DEFAULT_COMPANY_ORDER,
+                "ticket_categories": ticket_categories(active_only=True),
+                "ticket_types": ticket_types(active_only=True),
+                "ticket_priorities": ticket_priorities(active_only=True),
+                "ticket_numbering": ticket_numbering(),
             }
         }
     )
@@ -254,7 +456,7 @@ def tickets(request, portal=False):
             request.user, payload, request.headers.get("Idempotency-Key"), portal=portal
         )
         return Response(
-            {"data": ticket_json(ticket, detail=True, portal=portal)},
+            {"data": ticket_json(ticket, detail=True, portal=portal, viewer=request.user)},
             status=201 if created else 200,
         )
     qs = policies.tickets_visible(request.user, portal=portal)
@@ -266,6 +468,7 @@ def tickets(request, portal=False):
     if query:
         condition = (
             Q(title__icontains=query)
+            | Q(ticket_number__icontains=query)
             | Q(requester_snapshot__name__icontains=query)
             | Q(requester_snapshot__organization__icontains=query)
         )
@@ -273,12 +476,250 @@ def tickets(request, portal=False):
         if digits.isdigit():
             condition |= Q(sequence_id=int(digits))
         qs = qs.filter(condition)
+    category = request.query_params.get("category", "").strip().upper()
+    if category:
+        qs = qs.filter(category=category[:40])
     state = request.query_params.get("status")
     if state:
         if state not in dict(Ticket.STATES):
             raise ValidationError("상태를 확인하세요.")
         qs = qs.filter(status=state)
     return paginate(request, qs, ticket_json)
+
+
+def _ticket_report_scope(request):
+    from datetime import date, datetime, time, timedelta
+    from zoneinfo import ZoneInfo
+
+    if not request.user.role_grants.filter(role="support_agent").exists():
+        raise PermissionDenied("티켓 처리 현황 조회 권한이 없습니다.")
+
+    tz = ZoneInfo(display_timezone())
+    today = timezone.now().astimezone(tz).date()
+    default_start = today - timedelta(days=29)
+    raw_start = (request.query_params.get("start_date") or "").strip()
+    raw_end = (request.query_params.get("end_date") or "").strip()
+    try:
+        start_date = date.fromisoformat(raw_start) if raw_start else default_start
+        end_date = date.fromisoformat(raw_end) if raw_end else today
+    except ValueError:
+        raise ValidationError("조회 기간 날짜 형식을 확인하세요. (YYYY-MM-DD)")
+    if end_date < start_date:
+        raise ValidationError("종료일은 시작일보다 빠를 수 없습니다.")
+    if (end_date - start_date).days > 366:
+        raise ValidationError("조회 기간은 최대 1년(366일)까지 지정할 수 있습니다.")
+
+    basis = (request.query_params.get("basis") or "created").strip()
+    if basis not in ("created", "resolved"):
+        basis = "created"
+    company = (request.query_params.get("company") or "").strip()[:20]
+    category = (request.query_params.get("category") or "").strip().upper()[:40]
+
+    start_dt = datetime.combine(start_date, time.min, tzinfo=tz)
+    end_dt = datetime.combine(end_date + timedelta(days=1), time.min, tzinfo=tz)
+
+    base_qs = policies.tickets_visible(request.user)
+    available_companies = sorted(
+        set(base_qs.values_list("company__code", flat=True))
+    )
+    qs = base_qs
+    if basis == "resolved":
+        qs = qs.filter(
+            status__in=["RESOLVED", "CLOSED"]
+        ).filter(
+            Q(resolved_at__gte=start_dt, resolved_at__lt=end_dt)
+            | Q(resolved_at__isnull=True, closed_at__gte=start_dt, closed_at__lt=end_dt)
+        )
+    else:
+        qs = qs.filter(created_at__gte=start_dt, created_at__lt=end_dt)
+    if company:
+        qs = qs.filter(company__code=company)
+    if category:
+        qs = qs.filter(category=category)
+    return qs, start_date, end_date, basis, company, category, available_companies, tz
+
+
+@api_view(["GET"])
+@read_snapshot()
+def ticket_report(request):
+    from datetime import timedelta
+
+    qs, start_date, end_date, basis, company, category, available_companies, tz = _ticket_report_scope(request)
+    rows = list(
+        qs.select_related("company", "assignee", "assignee__employee", "team").order_by("-created_at")
+    )
+    completed_states = {"RESOLVED", "CLOSED"}
+    open_states = set(policies.OPEN_STATES)
+
+    total = len(rows)
+    completed = 0
+    open_count = 0
+    cancelled = 0
+    durations_hours = []
+    by_company = {}
+    by_category = {}
+    by_assignee = {}
+    day_buckets = {}
+
+    cur = start_date
+    while cur <= end_date:
+        day_buckets[cur.isoformat()] = {"date": cur.isoformat(), "created": 0, "completed": 0}
+        cur += timedelta(days=1)
+
+    items = []
+    for t in rows:
+        is_completed = t.status in completed_states
+        is_open = t.status in open_states
+        is_cancelled = t.status == "CANCELLED"
+        if is_completed:
+            completed += 1
+        elif is_open:
+            open_count += 1
+        elif is_cancelled:
+            cancelled += 1
+
+        done_dt = t.resolved_at or t.closed_at
+        if is_completed and done_dt and t.created_at and done_dt >= t.created_at:
+            durations_hours.append((done_dt - t.created_at).total_seconds() / 3600.0)
+
+        comp_code = t.company.code
+        comp_bucket = by_company.setdefault(
+            comp_code,
+            {"code": comp_code, "name": t.company.name, "total": 0, "completed": 0, "open": 0, "cancelled": 0},
+        )
+        comp_bucket["total"] += 1
+        if is_completed:
+            comp_bucket["completed"] += 1
+        elif is_open:
+            comp_bucket["open"] += 1
+        elif is_cancelled:
+            comp_bucket["cancelled"] += 1
+
+        cat_info = resolve_ticket_category(t.category) or {"code": t.category, "name": t.category}
+        cat_code = cat_info["code"]
+        cat_bucket = by_category.setdefault(
+            cat_code,
+            {"code": cat_code, "name": cat_info["name"], "total": 0, "completed": 0, "open": 0},
+        )
+        cat_bucket["total"] += 1
+        if is_completed:
+            cat_bucket["completed"] += 1
+        elif is_open:
+            cat_bucket["open"] += 1
+
+        assignee_name = services.actor_name(t.assignee) if t.assignee_id else "미배정"
+        ass_bucket = by_assignee.setdefault(
+            assignee_name,
+            {"name": assignee_name, "total": 0, "completed": 0, "open": 0},
+        )
+        ass_bucket["total"] += 1
+        if is_completed:
+            ass_bucket["completed"] += 1
+        elif is_open:
+            ass_bucket["open"] += 1
+
+        c_day = t.created_at.astimezone(tz).date().isoformat()
+        if c_day in day_buckets:
+            day_buckets[c_day]["created"] += 1
+        if is_completed and done_dt:
+            d_day = done_dt.astimezone(tz).date().isoformat()
+            if d_day in day_buckets:
+                day_buckets[d_day]["completed"] += 1
+
+        if len(items) < 200:
+            type_info = resolve_ticket_type(t.type) or {"code": t.type, "name": t.type}
+            pri_info = resolve_ticket_priority(t.priority) or {"code": t.priority, "name": t.priority}
+            items.append({
+                "id": str(t.id),
+                "number": t.number,
+                "title": t.title,
+                "company": comp_code,
+                "category_code": cat_code,
+                "category_label": cat_info["name"],
+                "type_label": type_info["name"],
+                "priority_label": pri_info["name"],
+                "status": t.status,
+                "status_label": t.get_status_display(),
+                "requester": (t.requester_snapshot or {}).get("name", ""),
+                "organization": (t.requester_snapshot or {}).get("organization", ""),
+                "assignee": assignee_name,
+                "created_at": t.created_at.isoformat(),
+                "completed_at": done_dt.isoformat() if done_dt else None,
+            })
+
+    avg_hours = round(sum(durations_hours) / len(durations_hours), 1) if durations_hours else None
+    return Response({
+        "data": {
+            "filters": {
+                "start_date": start_date.isoformat(),
+                "end_date": end_date.isoformat(),
+                "basis": basis,
+                "company": company,
+                "category": category,
+            },
+            "companies": available_companies,
+            "summary": {
+                "total": total,
+                "completed": completed,
+                "open": open_count,
+                "cancelled": cancelled,
+                "completion_rate": round((completed / total) * 100, 1) if total else 0.0,
+                "avg_hours": avg_hours,
+            },
+            "by_company": sorted(by_company.values(), key=lambda x: (-x["total"], x["code"])),
+            "by_category": sorted(by_category.values(), key=lambda x: (-x["total"], x["code"])),
+            "by_assignee": sorted(by_assignee.values(), key=lambda x: (-x["completed"], -x["total"], x["name"])),
+            "timeline": [day_buckets[k] for k in sorted(day_buckets.keys())],
+            "items": items,
+            "items_truncated": total > 200,
+        }
+    })
+
+
+@api_view(["GET"])
+def ticket_report_export(request):
+    from io import BytesIO
+    from openpyxl import Workbook
+
+    qs, start_date, end_date, basis, company, category, _, tz = _ticket_report_scope(request)
+    rows = qs.select_related("company", "assignee", "assignee__employee", "team").order_by("-created_at")
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "티켓 처리 현황"
+    ws.append([
+        "티켓 번호", "법인", "문의 종류", "요청 유형", "제목", "요청자", "소속 부서",
+        "담당자", "상태", "우선순위", "접수일시", "처리완료/종료일시",
+    ])
+    for t in rows:
+        cat_info = resolve_ticket_category(t.category) or {"name": t.category}
+        type_info = resolve_ticket_type(t.type) or {"name": t.type}
+        pri_info = resolve_ticket_priority(t.priority) or {"name": t.priority}
+        done_dt = t.resolved_at or t.closed_at
+        ws.append([
+            t.number,
+            t.company.code,
+            cat_info["name"],
+            type_info["name"],
+            t.title,
+            (t.requester_snapshot or {}).get("name", ""),
+            (t.requester_snapshot or {}).get("organization", ""),
+            services.actor_name(t.assignee) if t.assignee_id else "미배정",
+            t.get_status_display(),
+            pri_info["name"],
+            t.created_at.astimezone(tz).strftime("%Y-%m-%d %H:%M"),
+            done_dt.astimezone(tz).strftime("%Y-%m-%d %H:%M") if done_dt else "",
+        ])
+    output = BytesIO()
+    wb.save(output)
+    response = HttpResponse(
+        output.getvalue(),
+        content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    )
+    response["Content-Disposition"] = (
+        f'attachment; filename="Bumjin_ticket_report_{start_date}_{end_date}.xlsx"'
+    )
+    return response
 
 
 @api_view(["GET", "PATCH"])
@@ -288,16 +729,18 @@ def ticket_detail(request, ticket_id, portal=False):
             raise PermissionDenied("직원은 처리 설정을 변경할 수 없습니다.")
         payload = parse(serializers.TicketMetadata, request.data)
         ticket = services.update_ticket(request.user, ticket_id, payload)
-        return Response({"data": ticket_json(ticket, detail=True)})
+        return Response({"data": ticket_json(ticket, detail=True, viewer=request.user)})
     ticket = get_object_or_404(policies.tickets_visible(request.user, portal=portal), pk=ticket_id)
-    return Response({"data": ticket_json(ticket, detail=True, portal=portal)})
+    return Response(
+        {"data": ticket_json(ticket, detail=True, portal=portal, viewer=request.user)}
+    )
 
 
 @api_view(["POST"])
 def claim(request, ticket_id):
     payload = parse(serializers.Claim, request.data)
     ticket = services.claim_ticket(request.user, ticket_id, payload["expected_version"])
-    return Response({"data": ticket_json(ticket, detail=True)})
+    return Response({"data": ticket_json(ticket, detail=True, viewer=request.user)})
 
 
 @api_view(["POST"])
@@ -311,7 +754,9 @@ def transition(request, ticket_id, portal=False):
         payload["reason"],
         portal=portal,
     )
-    return Response({"data": ticket_json(ticket, detail=True, portal=portal)})
+    return Response(
+        {"data": ticket_json(ticket, detail=True, portal=portal, viewer=request.user)}
+    )
 
 
 @api_view(["POST"])
@@ -319,10 +764,20 @@ def message(request, ticket_id, portal=False):
     payload = parse(
         serializers.MessageCreate if portal else serializers.AdminMessageCreate, request.data
     )
-    item = services.add_ticket_message(request.user, ticket_id, payload["body"],
-        portal=portal, internal=payload.get("internal", False))
+    item = services.add_ticket_message(
+        request.user,
+        ticket_id,
+        payload.get("body", ""),
+        portal=portal,
+        internal=payload.get("internal", False),
+        draft_id=payload.get("draft_id"),
+        attachment_ids=payload.get("attachment_ids"),
+    )
     ticket = item.ticket
-    return Response({"data": ticket_json(ticket, detail=True, portal=portal)}, status=201)
+    return Response(
+        {"data": ticket_json(ticket, detail=True, portal=portal, viewer=request.user)},
+        status=201,
+    )
 
 
 @api_view(["GET", "POST"])
@@ -358,11 +813,24 @@ def assets(request, portal=False):
         qs = qs.filter(Q(serial="") | Q(model=""))
     elif inspection == "aged":
         qs = qs.filter(pk__in=[a.pk for a in qs if asset_grade(a) == "C"])
+    qs = qs.prefetch_related(
+        Prefetch(
+            "assignments",
+            queryset=AssetAssignment.objects.filter(returned_at__isnull=True).select_related("employee"),
+            to_attr="active_assignments",
+        )
+    )
     response = paginate(request, qs.order_by("number", "id"), asset_json)
     base = policies.assets_visible(request.user, portal=portal)
+    counts = base.aggregate(
+        all=Count("pk"),
+        PC=Count("pk", filter=Q(category="PC")),
+        monitor=Count("pk", filter=Q(category="모니터")),
+    )
     response.data["meta"]["categories"] = {
-        "all": base.count(), "PC": base.filter(category="PC").count(),
-        "모니터": base.filter(category="모니터").count(),
+        "all": counts["all"],
+        "PC": counts["PC"],
+        "모니터": counts["monitor"],
     }
     return response
 
@@ -535,24 +1003,30 @@ def organizations(request):
         people = policies.employees_visible(request.user, role="organization_manager")
         employment = request.query_params.get("employment", "active")
         if employment == "retired":
-            people = people.filter(active=False)
+            people = people.filter(Q(employment_status="RESIGNED") | Q(active=False))
+        elif employment == "leave":
+            people = people.filter(employment_status="LEAVE")
         elif employment != "all":
-            people = people.filter(active=True)
+            people = people.filter(employment_status="ACTIVE", active=True)
         qs = qs.filter(
             Q(external_source="groupware")
+            | Q(external_source="")
+            | Q(external_source="manual")
             | ~Q(company_id__in=imported_companies)
             | Q(pk__in=people.values_list("organization_id", flat=True))
         )
-    return Response({"data": [
+    rows = [
         {
-            "id": str(o.id), "name": o.name, "company": o.company.code,
+            "id": str(o.id), "name": o.name, "company": o.company.code, "company_id": str(o.company_id),
             "parent_id": str(o.parent_id) if o.parent_id else None,
             "department_code": o.external_code,
             "source": o.external_source,
             "sort_order": (o.external_data or {}).get("source_row", 0),
         }
         for o in qs.select_related("company", "parent").order_by("company__code", "name")
-    ]})
+    ]
+    rows.sort(key=lambda r: (_company_sort_key(r["company"]), r["sort_order"], r["name"]))
+    return Response({"data": rows})
 
 
 @api_view(["GET"])
@@ -564,13 +1038,17 @@ def employees(request):
     if request.query_params.get("directory") == "1":
         employment = request.query_params.get("employment", "active")
         if employment == "retired":
-            qs = qs.filter(active=False)
+            qs = qs.filter(Q(employment_status="RESIGNED") | Q(active=False))
+        elif employment == "leave":
+            qs = qs.filter(employment_status="LEAVE")
         elif employment != "all":
-            qs = qs.filter(active=True)
+            qs = qs.filter(employment_status="ACTIVE", active=True)
         def directory_employee(employee):
             return {
                 "id": str(employee.id),
                 "active": employee.active,
+                "employment_status": employee.employment_status,
+                "employment_status_label": employee.get_employment_status_display(),
                 "groupware_uid": employee.groupware_uid,
                 "version": employee.version,
                 "ldap_department": sync_state(employee),
@@ -581,6 +1059,7 @@ def employees(request):
                 "organization": employee.organization.name,
                 "organization_id": str(employee.organization_id),
                 "company": employee.company.code,
+                "company_id": str(employee.company_id),
             }
         return paginate(request, qs.select_related("company", "organization").order_by("name", "id"), directory_employee)
     qs = qs.filter(active=True)
@@ -693,14 +1172,19 @@ def draft_remove(request, draft_id, file_id):
 
 @api_view(["GET"])
 def download(request, file_id):
-    file = get_object_or_404(Attachment.objects.select_related("draft"), pk=file_id)
+    file = get_object_or_404(
+        Attachment.objects.select_related("draft", "message"), pk=file_id
+    )
     if file.ticket_id:
-        allowed = (
-            policies.tickets_visible(request.user).filter(pk=file.ticket_id).exists()
-            or policies.tickets_visible(request.user, portal=True)
-            .filter(pk=file.ticket_id)
-            .exists()
-        )
+        if file.message_id and file.message.internal:
+            allowed = policies.tickets_visible(request.user).filter(pk=file.ticket_id).exists()
+        else:
+            allowed = (
+                policies.tickets_visible(request.user).filter(pk=file.ticket_id).exists()
+                or policies.tickets_visible(request.user, portal=True)
+                .filter(pk=file.ticket_id)
+                .exists()
+            )
     else:
         allowed = (
             file.draft.owner_id == request.user.pk
@@ -746,4 +1230,184 @@ def employee_department(request, employee_id):
     employee, state = sync_employee(employee.id, request.user)
     return Response({"data": {"id": str(employee.id), "version": employee.version,
                              "ldap_department": state}}, status=200)
+
+
+@api_view(["GET"])
+@authentication_classes([ApiSessionAuthentication, DesktopNotifierTokenAuthentication])
+@read_snapshot()
+def ticket_events(request, portal=False):
+    visible = policies.tickets_visible(request.user, portal=portal)
+    actions = (
+        ("ticket.claimed", "ticket.transitioned", "ticket.message_added")
+        if portal
+        else ("ticket.created", "ticket.claimed", "ticket.transitioned", "ticket.message_added")
+    )
+    ticket_q = Q(ticket__in=visible, action__in=actions)
+    emp = policies.employee_for(request.user)
+    if portal:
+        notice_q = (
+            Q(action="content.notice_published") & (Q(company__isnull=True) | Q(company=emp.company))
+            if emp
+            else Q(pk__isnull=True)
+        )
+    elif request.user.is_superuser:
+        notice_q = Q(action="content.notice_published")
+    else:
+        notice_q = Q(action="content.notice_published") & (
+            Q(company__isnull=True) | policies.company_scope(request.user, "support_agent")
+        )
+    qs = (
+        AuditEvent.objects.filter(ticket_q | notice_q)
+        .select_related("ticket", "actor")
+        .order_by("id")
+    )
+    if portal:
+        qs = qs.exclude(action="ticket.message_added", data__internal=True)
+    since_raw = request.query_params.get("since_id")
+    if since_raw is None or since_raw == "":
+        latest = qs.order_by("-id").values_list("id", flat=True).first() or 0
+        return Response({"data": {"cursor": latest, "events": []}})
+    try:
+        since_id = int(since_raw)
+        if since_id < 0:
+            raise ValueError()
+    except (ValueError, TypeError):
+        raise ValidationError("since_id 값을 확인하세요.")
+
+    rows = list(
+        qs.filter(id__gt=since_id)
+        .exclude(Q(action__startswith="ticket.", actor=request.user))[:20]
+    )
+    latest_any = qs.order_by("-id").values_list("id", flat=True).first() or 0
+    cursor = rows[-1].id if rows else max(since_id, latest_any)
+    base_path = "/portal/requests" if portal else "/admin/tickets"
+    status_titles = {
+        "RESOLVED": "처리 완료(해결)",
+        "CLOSED": "티켓 종료",
+        "WAITING_REQUESTER": "추가 확인 요청",
+        "WAITING_VENDOR": "외부 업체 대기",
+        "IN_PROGRESS": "처리 진행",
+        "CANCELLED": "티켓 취소",
+    }
+    events = []
+    for e in rows:
+        actor = services.actor_name(e.actor) if e.actor_id else "시스템"
+        if e.action == "content.notice_published":
+            data = e.data or {}
+            article_id = data.get("article_id", "")
+            notice_title = (data.get("title") or "새 공지사항").strip()
+            notice_summary = (data.get("summary") or "").strip()
+            notice_url = (
+                f"/portal/knowledge?article={article_id}"
+                if (portal or emp)
+                else "/admin/settings"
+            )
+            events.append(
+                {
+                    "id": e.id,
+                    "ticket_id": "",
+                    "ticket_number": "NOTICE",
+                    "action": e.action,
+                    "title": f"[공지사항] {notice_title}",
+                    "body": (notice_summary or f"{actor}님이 새 공지사항을 등록했습니다.")[:180],
+                    "url": notice_url,
+                    "created_at": e.created_at.isoformat(),
+                }
+            )
+            continue
+        t = e.ticket
+        if not t:
+            continue
+        if e.action == "ticket.created":
+            title = f"[{t.number}] 새 지원 요청 접수"
+            body = f"{actor}: {t.title}"
+        elif e.action == "ticket.message_added":
+            is_internal = bool((e.data or {}).get("internal"))
+            title = f"[{t.number}] {'새 내부 메모' if is_internal else '새 답변 등록'}"
+            body = f"{actor}님이 {'내부 메모' if is_internal else '답변'}를 남겼습니다: {t.title}"
+        elif e.action == "ticket.claimed":
+            title = f"[{t.number}] 담당자 배정"
+            body = f"{t.title} — {ticket_notice_text(e.action, e.data, actor)}"
+        else:
+            after = (e.data or {}).get("after")
+            title = f"[{t.number}] {status_titles.get(after, '상태 변경')}"
+            body = f"{t.title} — {ticket_notice_text(e.action, e.data, actor)}"
+        events.append(
+            {
+                "id": e.id,
+                "ticket_id": str(t.id),
+                "ticket_number": t.number,
+                "action": e.action,
+                "title": title,
+                "body": body[:180],
+                "url": f"{base_path}?ticket={t.id}",
+                "created_at": e.created_at.isoformat(),
+            }
+        )
+    return Response({"data": {"cursor": cursor, "events": events}})
+
+
+@api_view(["GET"])
+def desktop_notifier_download(request, portal=False):
+    if portal:
+        if not policies.employee_for(request.user):
+            raise PermissionDenied("임직원 계정만 PC 알림 앱을 받을 수 있습니다.")
+    elif not policies.is_manager(request.user) and not request.user.is_superuser:
+        raise PermissionDenied("운영자 권한이 필요합니다.")
+
+    area = "portal" if portal else "admin"
+    token = create_desktop_notifier_token(request.user, area)
+    server_url = request.build_absolute_uri("/").rstrip("/")
+    user_name = services.actor_name(request.user)
+    notifier_dir = Path(__file__).resolve().parent / "desktop_notifier"
+
+    config_payload = {
+        "server_url": server_url,
+        "area": area,
+        "username": request.user.username,
+        "user_name": user_name,
+        "token": token,
+        "poll_interval_sec": 10,
+    }
+    guide_text = "\r\n".join(
+        [
+            "=== 범진 IT 데스크톱(PC) 알림 앱 설치 안내 ===",
+            f"접속 서버: {server_url}",
+            f"계정: {user_name} ({request.user.username}) / {'직원 포털' if portal else '운영자'}",
+            "",
+            "[설치 방법]",
+            "1. 내려받은 bumjin-it-notifier.zip 파일의 압축을 아무 폴더에나 풀어주세요.",
+            "2. 압축을 푼 폴더 안의 'install.bat' 파일을 더블클릭하여 실행하세요.",
+            "   (Windows PC 보호 화면이 뜨면 '추가 정보' -> '실행'을 클릭하세요.)",
+            "3. 설치가 완료되면 우측 하단에 카카오톡처럼 테스트 알림이 뜨며,",
+            "   Windows 시작 시 자동으로 백그라운드 실행됩니다.",
+            "",
+            "[기능 안내]",
+            "- 브라우저를 완전히 닫아 놓아도 10초마다 새 문의/답변/상태 변경 알림이 뜹니다.",
+            "- 알림 창을 클릭하면 기본 브라우저에서 해당 티켓 화면이 바로 열립니다.",
+            "- 트레이(시계 옆 ^)의 'IT' 아이콘을 우클릭하면 소리 끄기, 1시간 방해 금지,",
+            "  자동 실행 해제, 종료 등을 설정할 수 있습니다.",
+            "- 삭제하려면 'uninstall.bat'을 실행하세요.",
+        ]
+    )
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        for fname in ("install.bat", "uninstall.bat"):
+            raw = (notifier_dir / fname).read_text(encoding="utf-8")
+            zf.writestr(fname, raw.replace("\r\n", "\n").replace("\n", "\r\n").encode("ascii"))
+        for fname in ("install.ps1", "uninstall.ps1", "notifier.ps1"):
+            raw = (notifier_dir / fname).read_text(encoding="utf-8-sig")
+            zf.writestr(fname, raw.replace("\r\n", "\n").replace("\n", "\r\n").encode("utf-8-sig"))
+        icon_path = Path(__file__).resolve().parent / "static" / "operations" / "bumjinicon.png"
+        if icon_path.exists():
+            zf.writestr("bumjinicon.png", icon_path.read_bytes())
+        zf.writestr("config.json", json.dumps(config_payload, ensure_ascii=False, indent=2).encode("utf-8"))
+        zf.writestr("사용방법.txt", guide_text.encode("utf-8-sig"))
+
+    response = HttpResponse(buf.getvalue(), content_type="application/zip")
+    response["Content-Disposition"] = 'attachment; filename="bumjin-it-notifier.zip"'
+    response["Cache-Control"] = "no-store"
+    return response
+
 

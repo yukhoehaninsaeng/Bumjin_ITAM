@@ -5,6 +5,19 @@ from django.db.models import Q
 from django.utils import timezone
 
 
+DEFAULT_COMPANIES = [
+    ("BJE", "BJE"),
+    ("BJC", "BJC"),
+    ("BJM", "BJM"),
+    ("BJIA", "BJIA"),
+    ("BJV", "BJV"),
+    ("BEI", "BEI"),
+    ("BJAM", "BJAM"),
+    ("HBJ", "HBJ"),
+    ("기타", "기타 법인"),
+]
+
+
 class Company(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     code = models.CharField(max_length=20, unique=True)
@@ -47,6 +60,11 @@ class Organization(models.Model):
 
 
 class Employee(models.Model):
+    EMPLOYMENT_STATUSES = [
+        ("ACTIVE", "재직"),
+        ("LEAVE", "휴직"),
+        ("RESIGNED", "퇴사"),
+    ]
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     user = models.OneToOneField(
         settings.AUTH_USER_MODEL,
@@ -60,6 +78,9 @@ class Employee(models.Model):
     name = models.CharField(max_length=80)
     email = models.EmailField(blank=True)
     active = models.BooleanField(default=True)
+    employment_status = models.CharField(
+        max_length=16, choices=EMPLOYMENT_STATUSES, default="ACTIVE"
+    )
     directory_source = models.CharField(max_length=80, blank=True)
     directory_id = models.CharField(max_length=255, blank=True)
     directory_uid = models.CharField(max_length=128, blank=True)
@@ -195,6 +216,31 @@ class MaintenanceContract(models.Model):
         ]
 
 
+class ServiceCatalogItem(models.Model):
+    """Standardized service request catalog entry with dynamic form schema and approval steps."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    code = models.CharField(max_length=40, unique=True)
+    name = models.CharField(max_length=120)
+    description = models.TextField(blank=True)
+    category = models.CharField(max_length=40, default="SW")
+    default_priority = models.CharField(
+        max_length=10,
+        choices=[("URGENT", "긴급"), ("HIGH", "높음"), ("NORMAL", "보통"), ("LOW", "낮음")],
+        default="NORMAL",
+    )
+    team = models.ForeignKey(SupportTeam, null=True, blank=True, on_delete=models.SET_NULL)
+    form_schema = models.JSONField(default=list, blank=True)
+    approval_steps = models.JSONField(default=list, blank=True)
+    is_active = models.BooleanField(default=True)
+    sort_order = models.PositiveIntegerField(default=0)
+    created_at = models.DateTimeField(default=timezone.now)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["sort_order", "name"]
+
+
 class TicketSequence(models.Model):
     """Database-generated ticket numbers; gaps are intentional and never reused."""
 
@@ -215,6 +261,7 @@ class Ticket(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     # A DB-generated identity, never MAX()+1. UUID is the stable API identifier.
     sequence = models.OneToOneField(TicketSequence, on_delete=models.PROTECT)
+    ticket_number = models.CharField(max_length=40, blank=True, default="", db_index=True)
     company = models.ForeignKey(Company, on_delete=models.PROTECT)
     requester = models.ForeignKey(
         Employee, on_delete=models.PROTECT, related_name="requested_tickets"
@@ -231,15 +278,8 @@ class Ticket(models.Model):
         default="INCIDENT",
     )
     category = models.CharField(
-        max_length=30,
-        choices=[
-            ("DEVICE", "PC·주변기기"),
-            ("ACCOUNT", "계정·권한"),
-            ("SOFTWARE", "소프트웨어"),
-            ("NETWORK", "네트워크"),
-            ("OTHER", "기타"),
-        ],
-        default="DEVICE",
+        max_length=40,
+        default="SW",
     )
     status = models.CharField(max_length=24, choices=STATES, default="NEW")
     priority = models.CharField(max_length=10, choices=PRIORITIES, default="NORMAL")
@@ -252,6 +292,14 @@ class Ticket(models.Model):
         related_name="assigned_tickets",
     )
     assets = models.ManyToManyField(Asset, blank=True)
+    catalog_item = models.ForeignKey(
+        ServiceCatalogItem,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="tickets",
+    )
+    catalog_data = models.JSONField(default=dict, blank=True)
     due_at = models.DateTimeField(null=True, blank=True)
     created_at = models.DateTimeField(default=timezone.now)
     updated_at = models.DateTimeField(auto_now=True)
@@ -276,7 +324,7 @@ class Ticket(models.Model):
 
     @property
     def number(self):
-        return f"TK-{self.sequence_id:06d}"
+        return self.ticket_number or f"TK-{self.sequence_id:06d}"
 
 
 class TicketMessage(models.Model):
@@ -295,7 +343,9 @@ class UploadDraft(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     owner = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE)
     expires_at = models.DateTimeField()
-    ticket = models.OneToOneField(Ticket, null=True, blank=True, on_delete=models.PROTECT)
+    ticket = models.ForeignKey(
+        Ticket, null=True, blank=True, on_delete=models.PROTECT, related_name="upload_drafts"
+    )
 
 
 def attachment_path(instance, filename):
@@ -307,6 +357,9 @@ class Attachment(models.Model):
     draft = models.ForeignKey(UploadDraft, on_delete=models.PROTECT, related_name="attachments")
     ticket = models.ForeignKey(
         Ticket, null=True, blank=True, on_delete=models.PROTECT, related_name="attachments"
+    )
+    message = models.ForeignKey(
+        TicketMessage, null=True, blank=True, on_delete=models.PROTECT, related_name="attachments"
     )
     file = models.FileField(upload_to=attachment_path, max_length=200)
     name = models.CharField(max_length=255)
@@ -453,6 +506,10 @@ class PortalArticle(models.Model):
     body = models.TextField(blank=True)
     status = models.CharField(max_length=10, choices=[('DRAFT','초안'),('PUBLISHED','게시'),('ARCHIVED','보관')], default='DRAFT')
     company = models.ForeignKey(Company, null=True, blank=True, on_delete=models.PROTECT)
+    category = models.CharField(max_length=40, blank=True, default="")
+    source_ticket = models.ForeignKey(
+        Ticket, null=True, blank=True, on_delete=models.SET_NULL, related_name="kb_articles"
+    )
     pinned = models.BooleanField(default=False)
     sort_order = models.PositiveIntegerField(default=0)
     version = models.PositiveIntegerField(default=1)
@@ -473,3 +530,242 @@ class PortalArticleImage(models.Model):
     position = models.PositiveIntegerField(default=0)
     active = models.BooleanField(default=False)
     created_at = models.DateTimeField(default=timezone.now)
+
+
+def portal_article_file_path(instance, filename):
+    return f"portal-articles-files/{instance.id.hex[:2]}/{instance.id.hex}"
+
+
+class PortalArticleAttachment(models.Model):
+    """General file attachment (up to 100MB) for PortalArticle notices/help."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    article = models.ForeignKey(PortalArticle, on_delete=models.CASCADE, related_name="files")
+    file = models.FileField(upload_to=portal_article_file_path, max_length=200)
+    name = models.CharField(max_length=255)
+    media_type = models.CharField(max_length=120, default="application/octet-stream")
+    size = models.PositiveBigIntegerField(default=0)
+    checksum = models.CharField(max_length=64, blank=True, default="")
+    position = models.PositiveIntegerField(default=0)
+    active = models.BooleanField(default=False)
+    created_at = models.DateTimeField(default=timezone.now)
+
+
+class TicketApproval(models.Model):
+    """Multi-step approval workflow item attached to a service request ticket."""
+
+    STATES = [
+        ("PENDING", "승인 대기"),
+        ("APPROVED", "승인"),
+        ("REJECTED", "반려"),
+        ("SKIPPED", "건너뜀"),
+    ]
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    ticket = models.ForeignKey(Ticket, on_delete=models.CASCADE, related_name="approvals")
+    step_order = models.PositiveIntegerField(default=1)
+    step_name = models.CharField(max_length=120)
+    approver_role = models.CharField(max_length=40, blank=True, default="")
+    approver = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="pending_approvals",
+    )
+    status = models.CharField(max_length=16, choices=STATES, default="PENDING")
+    decided_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="decided_approvals",
+    )
+    decided_at = models.DateTimeField(null=True, blank=True)
+    comment = models.TextField(blank=True)
+    created_at = models.DateTimeField(default=timezone.now)
+
+    class Meta:
+        ordering = ["step_order", "created_at"]
+
+
+class TicketSubTask(models.Model):
+    """Checklist / sub-task inside a ticket for multi-team or multi-step execution."""
+
+    STATES = [
+        ("TODO", "할 일"),
+        ("IN_PROGRESS", "진행 중"),
+        ("DONE", "완료"),
+        ("CANCELLED", "취소"),
+    ]
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    ticket = models.ForeignKey(Ticket, on_delete=models.CASCADE, related_name="subtasks")
+    title = models.CharField(max_length=200)
+    description = models.TextField(blank=True)
+    team = models.ForeignKey(SupportTeam, null=True, blank=True, on_delete=models.SET_NULL)
+    assignee = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="assigned_subtasks",
+    )
+    status = models.CharField(max_length=16, choices=STATES, default="TODO")
+    sort_order = models.PositiveIntegerField(default=0)
+    due_at = models.DateTimeField(null=True, blank=True)
+    completed_at = models.DateTimeField(null=True, blank=True)
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="+"
+    )
+    created_at = models.DateTimeField(default=timezone.now)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["sort_order", "created_at"]
+
+
+class RoutingRule(models.Model):
+    """Automatic ticket triage/routing rule evaluated on ticket creation."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    name = models.CharField(max_length=120)
+    company = models.ForeignKey(Company, null=True, blank=True, on_delete=models.CASCADE)
+    ticket_type = models.CharField(max_length=20, blank=True, default="")
+    category = models.CharField(max_length=40, blank=True, default="")
+    keyword = models.CharField(max_length=120, blank=True, default="")
+    target_team = models.ForeignKey(SupportTeam, null=True, blank=True, on_delete=models.SET_NULL)
+    target_assignee = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="+",
+    )
+    set_priority = models.CharField(max_length=10, blank=True, default="")
+    priority_order = models.PositiveIntegerField(default=100)
+    is_active = models.BooleanField(default=True)
+    created_at = models.DateTimeField(default=timezone.now)
+
+    class Meta:
+        ordering = ["priority_order", "name"]
+
+
+class CannedResponse(models.Model):
+    """Reusable reply template / macro for support agents."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    title = models.CharField(max_length=120)
+    category = models.CharField(max_length=40, blank=True, default="")
+    body = models.TextField()
+    target_status = models.CharField(max_length=24, blank=True, default="")
+    is_active = models.BooleanField(default=True)
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="+"
+    )
+    created_at = models.DateTimeField(default=timezone.now)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["title"]
+
+
+class ProblemSequence(models.Model):
+    pass
+
+
+class Problem(models.Model):
+    """ITIL Problem Management record linking recurring incidents with RCA & workaround."""
+
+    STATES = [
+        ("OPEN", "등록"),
+        ("INVESTIGATING", "원인 조사 중"),
+        ("KNOWN_ERROR", "알려진 오류(KEDB)"),
+        ("RESOLVED", "해결"),
+        ("CLOSED", "종료"),
+    ]
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    sequence = models.OneToOneField(ProblemSequence, on_delete=models.PROTECT)
+    problem_number = models.CharField(max_length=40, unique=True)
+    company = models.ForeignKey(Company, on_delete=models.PROTECT)
+    title = models.CharField(max_length=200)
+    description = models.TextField(blank=True)
+    status = models.CharField(max_length=20, choices=STATES, default="OPEN")
+    priority = models.CharField(max_length=10, choices=Ticket.PRIORITIES, default="NORMAL")
+    root_cause = models.TextField(blank=True)
+    workaround = models.TextField(blank=True)
+    known_error = models.BooleanField(default=False)
+    owner = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="owned_problems",
+    )
+    tickets = models.ManyToManyField(Ticket, blank=True, related_name="problems")
+    assets = models.ManyToManyField(Asset, blank=True, related_name="problems")
+    resolved_at = models.DateTimeField(null=True, blank=True)
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="+"
+    )
+    created_at = models.DateTimeField(default=timezone.now)
+    updated_at = models.DateTimeField(auto_now=True)
+    version = models.PositiveIntegerField(default=1)
+
+    class Meta:
+        ordering = ["-created_at", "-id"]
+
+
+class ChangeSequence(models.Model):
+    pass
+
+
+class ChangeRequest(models.Model):
+    """ITIL Change Management (RFC / CAB) record with implementation & rollback plans."""
+
+    TYPES = [("STANDARD", "표준 변경"), ("NORMAL", "일반 변경"), ("EMERGENCY", "긴급 변경")]
+    RISKS = [("LOW", "낮음"), ("MEDIUM", "중간"), ("HIGH", "높음")]
+    STATES = [
+        ("DRAFT", "초안"),
+        ("PENDING_CAB", "CAB 승인 대기"),
+        ("APPROVED", "승인됨"),
+        ("SCHEDULED", "일정 확정"),
+        ("IMPLEMENTING", "작업 중"),
+        ("COMPLETED", "완료"),
+        ("FAILED", "실패"),
+        ("ROLLED_BACK", "원복 완료"),
+        ("CANCELLED", "취소"),
+    ]
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    sequence = models.OneToOneField(ChangeSequence, on_delete=models.PROTECT)
+    change_number = models.CharField(max_length=40, unique=True)
+    company = models.ForeignKey(Company, on_delete=models.PROTECT)
+    title = models.CharField(max_length=200)
+    description = models.TextField(blank=True)
+    change_type = models.CharField(max_length=16, choices=TYPES, default="NORMAL")
+    risk_level = models.CharField(max_length=10, choices=RISKS, default="LOW")
+    status = models.CharField(max_length=20, choices=STATES, default="DRAFT")
+    implementation_plan = models.TextField(blank=True)
+    rollback_plan = models.TextField(blank=True)
+    impact_analysis = models.TextField(blank=True)
+    scheduled_start = models.DateTimeField(null=True, blank=True)
+    scheduled_end = models.DateTimeField(null=True, blank=True)
+    requester = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="requested_changes"
+    )
+    cab_approver = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="approved_changes",
+    )
+    cab_approved_at = models.DateTimeField(null=True, blank=True)
+    cab_comment = models.TextField(blank=True)
+    related_tickets = models.ManyToManyField(Ticket, blank=True, related_name="change_requests")
+    related_problems = models.ManyToManyField(Problem, blank=True, related_name="change_requests")
+    assets = models.ManyToManyField(Asset, blank=True, related_name="change_requests")
+    created_at = models.DateTimeField(default=timezone.now)
+    updated_at = models.DateTimeField(auto_now=True)
+    version = models.PositiveIntegerField(default=1)
+
+    class Meta:
+        ordering = ["-created_at", "-id"]

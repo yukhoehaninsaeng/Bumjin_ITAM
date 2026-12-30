@@ -8,7 +8,7 @@ from django.views.decorators.csrf import csrf_protect
 from django.views.decorators.http import require_http_methods, require_POST
 from django.db import connection
 from .auth import consume_login_attempt
-from .policies import employee_for, is_manager
+from .policies import active_role_grants, employee_for, is_manager
 
 
 @require_http_methods(["GET", "POST"])
@@ -68,7 +68,7 @@ def workspace(request):
         return render(request, "operations/forbidden.html", status=403)
     if portal and not employee_for(request.user):
         return render(request, "operations/forbidden.html", status=403)
-    roles = set(request.user.role_grants.values_list("role", flat=True))
+    roles = set(active_role_grants(request.user).values_list("role", flat=True))
     return render(
         request,
         "operations/workspace.html",
@@ -78,6 +78,19 @@ def workspace(request):
 
 def live(request):
     return JsonResponse({"status": "ok"})
+
+
+def service_worker(request):
+    from pathlib import Path
+
+    sw_path = Path(__file__).resolve().parent / "static" / "operations" / "sw.js"
+    response = HttpResponse(
+        sw_path.read_text(encoding="utf-8"),
+        content_type="application/javascript; charset=utf-8",
+    )
+    response["Service-Worker-Allowed"] = "/"
+    response["Cache-Control"] = "no-cache, no-store, must-revalidate"
+    return response
 
 
 def ready(request):

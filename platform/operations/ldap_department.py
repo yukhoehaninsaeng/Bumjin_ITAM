@@ -33,9 +33,19 @@ def connection():
         required = ['LDAP_HOST', 'LDAP_BIND_DN', 'LDAP_BIND_PASSWORD', 'LDAP_BASE_DN']
         if any(not config(key) for key in required):
             raise DepartmentSyncError('LDAP 접속 설정이 필요합니다.')
-        tls = ldap3.Tls(validate=ssl.CERT_REQUIRED, ca_certs_file=config('LDAP_CA_FILE') or None)
-        server = ldap3.Server(config('LDAP_HOST'), port=int(config('LDAP_PORT', '636')),
-                              use_ssl=True, tls=tls, connect_timeout=10)
+        port = int(config('LDAP_PORT', '636'))
+        use_ssl = port != 389
+        verify = config('LDAP_TLS_VERIFY', '1') != '0'
+        tls = (
+            ldap3.Tls(
+                validate=ssl.CERT_REQUIRED if verify else ssl.CERT_NONE,
+                ca_certs_file=config('LDAP_CA_FILE') or None,
+            )
+            if use_ssl
+            else None
+        )
+        server = ldap3.Server(config('LDAP_HOST'), port=port,
+                              use_ssl=use_ssl, tls=tls, connect_timeout=10)
         conn = ldap3.Connection(server, user=config('LDAP_BIND_DN'), password=config('LDAP_BIND_PASSWORD'),
                                 auto_bind=True, raise_exceptions=True, receive_timeout=10)
         yield conn
@@ -129,4 +139,68 @@ def sync_employee(employee_id, actor):
     AuditEvent.objects.create(actor=actor, company=employee.company, action='employee.ldap_department_sync',
         data={'employee_id': str(employee.id), 'status': state['status'], 'value': state['value']})
     return employee, state
+
+
+def sync_employee_profile_to_ldap(employee, actor=None):
+    """Sync name, email, department, and active/resigned account state to Synology LDAP."""
+    from ldap3 import MODIFY_REPLACE
+
+    if not config('LDAP_HOST') or not config('LDAP_BIND_DN') or not employee.directory_uid:
+        return {'status': 'skipped', 'message': 'LDAP 연동 정보가 없거나 미연결 계정입니다.'}
+    identity_attr = attribute(config('LDAP_ID_ATTRIBUTE', 'entryUUID'))
+    dept_attr = config('LDAP_DEPARTMENT_ATTRIBUTE', 'ou') or 'ou'
+    resigned = employee.employment_status == 'RESIGNED'
+    today_str = timezone.localdate().isoformat()
+    try:
+        with connection() as conn:
+            row = lookup(conn, employee.directory_uid, ['uid', identity_attr, 'objectClass'])
+            if employee.directory_id and values(row, identity_attr) and values(row, identity_attr) != [employee.directory_id]:
+                raise DepartmentSyncError('LDAP 계정 고유 ID가 일치하지 않습니다.')
+            changes = {
+                'gecos': [(MODIFY_REPLACE, [employee.name])],
+                'description': [(MODIFY_REPLACE, [f'DISABLED-{today_str}' if resigned else employee.name])],
+            }
+            if employee.email:
+                changes['mail'] = [(MODIFY_REPLACE, [employee.email])]
+            if dept_attr.lower() in {'departmentnumber', 'department', 'ou', 'synodepartment'}:
+                changes[dept_attr] = [(MODIFY_REPLACE, [employee.organization.name])]
+            obj_classes = {v.lower() for v in values(row, 'objectClass')}
+            if 'shadowaccount' in obj_classes:
+                changes['shadowExpire'] = [(MODIFY_REPLACE, ['1' if resigned else '-1'])]
+            if 'posixaccount' in obj_classes:
+                changes['loginShell'] = [(MODIFY_REPLACE, ['/sbin/nologin' if resigned else '/bin/sh'])]
+            if not conn.modify(row['dn'], changes):
+                minimal = {k: v for k, v in changes.items() if k in ('gecos', 'description', dept_attr, 'loginShell')}
+                if not conn.modify(row['dn'], minimal):
+                    raise DepartmentSyncError('LDAP 사용자 속성 반영에 실패했습니다.')
+        data = dict(employee.groupware_data or {})
+        data['ldap_department'] = {
+            'status': 'synced',
+            'value': employee.organization.name,
+            'attempted_at': timezone.now().isoformat(),
+        }
+        employee.groupware_data = data
+        employee.save(update_fields=['groupware_data'])
+        AuditEvent.objects.create(
+            actor=actor,
+            company=employee.company,
+            action='employee.ldap_profile_synced',
+            data={
+                'employee_id': str(employee.id),
+                'employment_status': employee.employment_status,
+                'resigned_disabled': resigned,
+            },
+        )
+        return {
+            'status': 'synced',
+            'message': '퇴사 처리 및 LDAP 계정 비활성화 완료' if resigned else 'LDAP 사용자 정보 반영 완료',
+        }
+    except Exception as error:
+        AuditEvent.objects.create(
+            actor=actor,
+            company=employee.company,
+            action='employee.ldap_profile_sync_failed',
+            data={'employee_id': str(employee.id), 'error': type(error).__name__},
+        )
+        return {'status': 'failed', 'message': str(error) or 'LDAP 반영에 실패했습니다.'}
 

@@ -1,5 +1,6 @@
 .env
 .env.*
+.platform.env
 !.env.example
 .venv/
 __pycache__/
@@ -11,6 +12,7 @@ __pycache__/
 *.lock
 backend/data/*
 !backend/data/.gitkeep
+platform/data/
 dist/
 node_modules/
 .vercel/

@@ -1,6 +1,8 @@
 import io
+import json
 import tempfile
 import uuid
+import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from django.contrib.auth import get_user_model
@@ -348,6 +350,77 @@ class WorkflowTests(TestCase):
         self.assertEqual(
             self.client.get("/api/v1/admin/dashboard").data["data"]["counts"]["overdue"], 1
         )
+
+    def test_ticket_events_notifications_respect_scope_and_internal_notes(self):
+        # Baseline cursors before ticket activity
+        portal_cursor = self.client.get("/api/v1/portal/ticket-events").data["data"]["cursor"]
+        self.manager()
+        admin_cursor = self.client.get("/api/v1/admin/ticket-events").data["data"]["cursor"]
+
+        # Employee creates ticket -> admin sees ticket.created, employee does not see own action
+        self.client.force_login(self.user, backend="operations.auth.LocalBackend")
+        ticket = self.create().data["data"]
+        self.assertEqual(
+            self.client.get(f"/api/v1/portal/ticket-events?since_id={portal_cursor}").data["data"]["events"],
+            [],
+        )
+        self.manager()
+        admin_res = self.client.get(f"/api/v1/admin/ticket-events?since_id={admin_cursor}").data["data"]
+        self.assertEqual([e["action"] for e in admin_res["events"]], ["ticket.created"])
+        admin_cursor = admin_res["cursor"]
+
+        # Agent claims, writes an internal memo (must be hidden from portal), writes public reply, and resolves
+        self.assertEqual(
+            self.client.post(
+                f"/api/v1/admin/tickets/{ticket['id']}/claim", {"expected_version": 1}, format="json"
+            ).status_code,
+            200,
+        )
+        self.assertEqual(
+            self.client.post(
+                f"/api/v1/admin/tickets/{ticket['id']}/messages",
+                {"body": "내부 확인용 메모", "internal": True},
+                format="json",
+            ).status_code,
+            201,
+        )
+        self.assertEqual(
+            self.client.post(
+                f"/api/v1/admin/tickets/{ticket['id']}/messages",
+                {"body": "확인 후 답변드립니다.", "internal": False},
+                format="json",
+            ).status_code,
+            201,
+        )
+        self.assertEqual(
+            self.client.post(
+                f"/api/v1/admin/tickets/{ticket['id']}/transition",
+                {"expected_version": 4, "status": "RESOLVED", "reason": "조치 완료"},
+                format="json",
+            ).status_code,
+            200,
+        )
+        # Admin should not be notified of own actions
+        self.assertEqual(
+            self.client.get(f"/api/v1/admin/ticket-events?since_id={admin_cursor}").data["data"]["events"],
+            [],
+        )
+
+        # Employee sees claim, public reply, and resolve — never the internal memo
+        self.client.force_login(self.user, backend="operations.auth.LocalBackend")
+        portal_res = self.client.get(f"/api/v1/portal/ticket-events?since_id={portal_cursor}").data["data"]
+        self.assertEqual(
+            [e["action"] for e in portal_res["events"]],
+            ["ticket.claimed", "ticket.message_added", "ticket.transitioned"],
+        )
+        self.assertNotIn("내부", str(portal_res["events"]))
+
+        # Another company's user cannot see this ticket's events
+        self.client.force_login(self.other_user, backend="operations.auth.LocalBackend")
+        self.assertEqual(
+            self.client.get("/api/v1/portal/ticket-events?since_id=0").data["data"]["events"],
+            [],
+        )
         self.client.force_login(self.user, backend="operations.auth.LocalBackend")
         self.assertEqual(
             self.client.patch(
@@ -388,6 +461,192 @@ class WorkflowTests(TestCase):
         self.assertEqual(result.data["data"], [])
         result = self.client.get(f"/api/v1/admin/employees/{self.employee.id}/assets")
         self.assertEqual(result.status_code, 404)
+
+    def test_category_prefix_ticket_numbers_and_custom_admin_categories(self):
+        sw1 = self.create(category="SW").data["data"]
+        sw2 = self.create(category="SW").data["data"]
+        hw1 = self.create(category="HW").data["data"]
+        self.assertTrue(sw1["number"].startswith("SW-") and sw1["number"].endswith("-001"))
+        self.assertTrue(sw2["number"].startswith("SW-") and sw2["number"].endswith("-002"))
+        self.assertTrue(hw1["number"].startswith("HW-") and hw1["number"].endswith("-001"))
+        self.assertEqual(sw1["category_label"], "소프트웨어")
+        self.assertEqual(hw1["category_label"], "하드웨어")
+
+        RoleGrant.objects.create(user=self.agent, role="system_admin", scope_type="GLOBAL")
+        self.manager()
+        cfg = self.client.get("/api/v1/admin/settings/ticket").data["data"]
+        custom_cats = cfg["categories"] + [{"code": "ERP", "name": "ERP 문의", "active": True}]
+        saved = self.client.patch(
+            "/api/v1/admin/settings/ticket",
+            {"categories": custom_cats, "version": cfg["version"]},
+            format="json",
+        )
+        self.assertEqual(saved.status_code, 200, saved.data)
+        self.client.force_login(self.user, backend="operations.auth.LocalBackend")
+        erp = self.create(category="ERP").data["data"]
+        self.assertTrue(erp["number"].startswith("ERP-") and erp["number"].endswith("-001"))
+        self.assertEqual(erp["category_label"], "ERP 문의")
+
+        self.manager()
+        cfg2 = self.client.get("/api/v1/admin/settings/ticket").data["data"]
+        custom_types = cfg2["types"] + [{"code": "CHANGE", "name": "변경 요청", "active": True}]
+        custom_priorities = cfg2["priorities"] + [{"code": "CRIT", "name": "심각", "active": True}]
+        custom_cats = cfg2["categories"] + [
+            {"code": "SEC", "name": "보안", "default_type": "CHANGE", "default_priority": "CRIT", "active": True}
+        ]
+        saved2 = self.client.patch(
+            "/api/v1/admin/settings/ticket",
+            {
+                "categories": custom_cats,
+                "types": custom_types,
+                "priorities": custom_priorities,
+                "numbering": {"separator": "_", "date_format": "YYMMDD", "seq_digits": 4},
+                "version": cfg2["version"],
+            },
+            format="json",
+        )
+        self.assertEqual(saved2.status_code, 200, saved2.data)
+        self.client.force_login(self.user, backend="operations.auth.LocalBackend")
+        sec = self.create(category="SEC", type="CHANGE").data["data"]
+        self.assertRegex(sec["number"], r"^SEC_\d{6}_0001$")
+        self.assertEqual(sec["type_label"], "변경 요청")
+        self.assertEqual(sec["priority_label"], "심각")
+
+    def test_chat_message_image_attachments_and_system_close_notice(self):
+        ticket = self.create(category="SW").data["data"]
+        draft = self.client.post("/api/v1/uploads/drafts", {}, format="json").data["data"]["id"]
+        uploaded = self.client.post(
+            f"/api/v1/uploads/drafts/{draft}/files", {"file": png()}, format="multipart"
+        ).data["data"]
+        reply = self.client.post(
+            f"/api/v1/portal/tickets/{ticket['id']}/messages",
+            {"body": "", "draft_id": draft, "attachment_ids": [uploaded["id"]]},
+            format="json",
+        )
+        self.assertEqual(reply.status_code, 201, reply.data)
+        messages = reply.data["data"]["messages"]
+        self.assertEqual(len(messages), 1)
+        self.assertEqual(len(messages[0]["attachments"]), 1)
+        self.assertEqual(messages[0]["author_role"], "requester")
+
+        self.manager()
+        claimed = self.client.post(
+            f"/api/v1/admin/tickets/{ticket['id']}/claim",
+            {"expected_version": reply.data["data"]["version"]},
+            format="json",
+        )
+        self.assertEqual(claimed.status_code, 200, claimed.data)
+        closed = self.client.post(
+            f"/api/v1/admin/tickets/{ticket['id']}/transition",
+            {
+                "expected_version": claimed.data["data"]["version"],
+                "status": "CLOSED",
+                "reason": "조치 완료되어 종료합니다.",
+            },
+            format="json",
+        )
+        self.assertEqual(closed.status_code, 200, closed.data)
+        notices = closed.data["data"]["notices"]
+        self.assertTrue(
+            any("해당 문의가 해결되어 티켓이 종료됩니다." in n["text"] for n in notices)
+        )
+
+    def test_ticket_report_aggregation_and_export(self):
+        t1 = self.create(category="SW").data["data"]
+        t2 = self.create(category="HW").data["data"]
+        self.manager()
+        claimed = self.client.post(
+            f"/api/v1/admin/tickets/{t1['id']}/claim",
+            {"expected_version": t1["version"]},
+            format="json",
+        ).data["data"]
+        self.client.post(
+            f"/api/v1/admin/tickets/{t1['id']}/transition",
+            {"expected_version": claimed["version"], "status": "RESOLVED", "reason": "완료"},
+            format="json",
+        )
+        rep = self.client.get("/api/v1/admin/tickets/report")
+        self.assertEqual(rep.status_code, 200, rep.data)
+        data = rep.data["data"]
+        self.assertEqual(data["summary"]["total"], 2)
+        self.assertEqual(data["summary"]["completed"], 1)
+        self.assertEqual(data["summary"]["open"], 1)
+        self.assertEqual(data["by_company"][0]["code"], "BJC")
+        self.assertEqual(data["by_company"][0]["total"], 2)
+        exp = self.client.get("/api/v1/admin/tickets/report/export")
+        self.assertEqual(exp.status_code, 200)
+        self.assertIn("spreadsheetml.sheet", exp["Content-Type"])
+        exp.close()
+
+    def test_portal_open_vs_done_ticket_queues(self):
+        t_open = self.create(category="SW").data["data"]
+        t_done = self.create(category="HW").data["data"]
+        self.manager()
+        claimed = self.client.post(
+            f"/api/v1/admin/tickets/{t_done['id']}/claim",
+            {"expected_version": t_done["version"]},
+            format="json",
+        ).data["data"]
+        self.client.post(
+            f"/api/v1/admin/tickets/{t_done['id']}/transition",
+            {"expected_version": claimed["version"], "status": "CLOSED", "reason": "해결 완료"},
+            format="json",
+        )
+        self.client.force_login(self.user, backend="operations.auth.LocalBackend")
+        res_open = self.client.get("/api/v1/portal/tickets?queue=open")
+        res_done = self.client.get("/api/v1/portal/tickets?queue=done")
+        self.assertEqual(res_open.status_code, 200)
+        self.assertEqual(res_done.status_code, 200)
+        self.assertEqual([t["id"] for t in res_open.data["data"]], [t_open["id"]])
+        self.assertEqual([t["id"] for t in res_done.data["data"]], [t_done["id"]])
+
+    def test_desktop_notifier_download_and_scoped_token_auth(self):
+        dl = self.client.get("/api/v1/portal/desktop-notifier/download")
+        self.assertEqual(dl.status_code, 200)
+        self.assertEqual(dl["Content-Type"], "application/zip")
+        with zipfile.ZipFile(io.BytesIO(dl.content)) as zf:
+            names = set(zf.namelist())
+            self.assertTrue(
+                {"install.bat", "install.ps1", "uninstall.bat", "uninstall.ps1", "launch.vbs", "notifier.ps1", "config.json", "사용방법.txt"}.issubset(names)
+            )
+            self.assertTrue(zf.read("notifier.ps1").startswith(b"\xef\xbb\xbf"))
+            self.assertTrue(zf.read("install.ps1").startswith(b"\xef\xbb\xbf"))
+            cfg = json.loads(zf.read("config.json").decode("utf-8"))
+        self.assertEqual(cfg["area"], "portal")
+        self.assertTrue(cfg["token"])
+
+        t = self.create(category="SW").data["data"]
+        token_client = APIClient()
+        initial = token_client.get(
+            "/api/v1/portal/ticket-events", HTTP_X_DESKTOP_TOKEN=cfg["token"]
+        )
+        self.assertEqual(initial.status_code, 200, initial.data)
+        cursor = initial.data["data"]["cursor"]
+
+        # Token is strictly scoped to portal ticket-events only.
+        self.assertEqual(
+            token_client.get("/api/v1/admin/ticket-events", HTTP_X_DESKTOP_TOKEN=cfg["token"]).status_code,
+            401,
+        )
+        self.assertEqual(
+            token_client.get("/api/v1/portal/tickets", HTTP_X_DESKTOP_TOKEN=cfg["token"]).status_code,
+            401,
+        )
+
+        # Agent reply generates an event visible via X-Desktop-Token without browser session.
+        self.manager()
+        self.client.post(
+            f"/api/v1/admin/tickets/{t['id']}/messages",
+            {"body": "처리 중입니다.", "internal": False},
+            format="json",
+        )
+        polled = token_client.get(
+            f"/api/v1/portal/ticket-events?since_id={cursor}",
+            HTTP_X_DESKTOP_TOKEN=cfg["token"],
+        )
+        self.assertEqual(polled.status_code, 200, polled.data)
+        self.assertEqual(len(polled.data["data"]["events"]), 1)
+        self.assertIn(t["number"], polled.data["data"]["events"][0]["title"])
 
 
 class PostgreSQLConcurrencyTests(TransactionTestCase):

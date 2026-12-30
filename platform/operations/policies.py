@@ -2,16 +2,26 @@ from django.db.models import Q
 from .models import Asset, Employee, Organization, RoleGrant, Ticket
 
 OPEN_STATES = ["NEW", "IN_PROGRESS", "WAITING_REQUESTER", "WAITING_VENDOR"]
+VALID_ROLES = {"support_agent", "asset_manager", "organization_manager", "system_admin"}
 
 
 def employee_for(user):
-    if not user.is_authenticated or not user.is_active:
+    if not user or not user.is_authenticated or not user.is_active:
         return None
-    return (
+    if hasattr(user, "_employee_cache"):
+        return user._employee_cache
+    if "employee" in getattr(user._state, "fields_cache", {}):
+        emp = user._state.fields_cache["employee"]
+        result = emp if (emp and emp.active and emp.company.active) else None
+        user._employee_cache = result
+        return result
+    emp = (
         Employee.objects.filter(user=user, active=True, company__active=True)
         .select_related("company", "organization")
         .first()
     )
+    user._employee_cache = emp
+    return emp
 
 
 def company_scope(user, role):
@@ -27,12 +37,23 @@ def company_scope(user, role):
     )
 
 
+def active_role_grants(user):
+    if not user or not user.is_authenticated or not user.is_active:
+        return RoleGrant.objects.none()
+    return RoleGrant.objects.filter(user=user, role__in=VALID_ROLES).filter(
+        Q(scope_type="GLOBAL", company__isnull=True)
+        | Q(scope_type="COMPANY", company__active=True)
+    )
+
+
 def is_manager(user):
-    return user.is_authenticated and user.is_active and RoleGrant.objects.filter(user=user).exists()
+    return active_role_grants(user).exists()
 
 
 def tickets_visible(user, *, portal=False):
-    qs = Ticket.objects.select_related("requester", "company", "team", "assignee")
+    qs = Ticket.objects.select_related(
+        "requester", "company", "team", "assignee", "assignee__employee", "assignee__employee__company"
+    )
     if portal:
         employee = employee_for(user)
         return qs.filter(requester=employee) if employee else qs.none()

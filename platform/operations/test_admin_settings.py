@@ -78,6 +78,21 @@ class AdminSettingsTests(TestCase):
         self.assertEqual(AuditEvent.objects.get().action,'permissions.granted')
         self.assertEqual(self.request(api.directory_accounts).data['data'][0]['uid'],'worker')
 
+    def test_directory_accounts_shows_granted_by_default_and_all_on_search(self):
+        plain_user=get_user_model().objects.create_user(username='plain')
+        Employee.objects.create(user=plain_user,company=self.company,organization=self.org,name='일반직원',directory_id='ldap-plain',directory_uid='plain',directory_source='synology')
+        self.assertEqual(self.request(api.directory_accounts).data['meta']['total'],0)
+        search=self.factory.get('/api/v1/admin/settings/accounts',{'q':'일반직원'})
+        force_authenticate(search,user=self.admin)
+        self.assertEqual(api.directory_accounts(search).data['data'][0]['uid'],'plain')
+
+    def test_grant_multiple_roles_checkbox_payload(self):
+        team=SupportTeam.objects.create(name='IT');team.companies.add(self.company)
+        r=self.request(api.grants,'post',{'employee_id':str(self.employee.id),'roles':['asset_manager','support_agent','organization_manager'],'scope_type':'COMPANY','company_id':str(self.company.id),'team_id':str(team.id)})
+        self.assertEqual(r.status_code,200)
+        self.assertEqual(RoleGrant.objects.filter(user=self.worker).count(),3)
+        self.assertTrue(team.members.filter(pk=self.worker.pk).exists())
+
     def test_support_role_requires_team_and_adds_membership(self):
         payload={'employee_id':str(self.employee.id),'role':'support_agent','scope_type':'COMPANY','company_id':str(self.company.id)}
         self.assertEqual(self.request(api.grants,'post',payload).status_code,400)

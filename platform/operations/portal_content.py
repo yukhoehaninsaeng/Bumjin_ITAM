@@ -12,15 +12,30 @@ from rest_framework import serializers
 from rest_framework.decorators import api_view
 from rest_framework.exceptions import PermissionDenied,ValidationError
 from rest_framework.response import Response
-from .models import PortalArticle,PortalArticleImage,Company,AuditEvent
+from pathlib import PurePath
+import hashlib
+import mimetypes
+from .models import PortalArticle,PortalArticleImage,PortalArticleAttachment,Company,AuditEvent
 from .policies import employee_for
 from .admin_settings import require_admin,paginate
 from .uploads import validate_upload
+
+MAX_ARTICLE_FILE_SIZE = 100 * 1024 * 1024
+ALLOWED_ARTICLE_EXTENSIONS = {
+    "png", "jpg", "jpeg", "webp", "gif", "bmp", "svg",
+    "pdf", "txt", "csv", "log", "md",
+    "xlsx", "xls", "docx", "doc", "pptx", "ppt", "hwp", "hwpx",
+    "zip", "7z",
+}
 
 
 class ImageSelection(serializers.Serializer):
     id=serializers.UUIDField()
     caption=serializers.CharField(max_length=200,allow_blank=True,default='')
+
+
+class FileSelection(serializers.Serializer):
+    id=serializers.UUIDField()
 
 
 class ArticlePayload(serializers.Serializer):
@@ -32,7 +47,9 @@ class ArticlePayload(serializers.Serializer):
     pinned=serializers.BooleanField(required=False)
     sort_order=serializers.IntegerField(min_value=0,max_value=9999,required=False)
     expected_version=serializers.IntegerField(min_value=1,required=False)
+    permanent=serializers.BooleanField(required=False,default=False)
     images=ImageSelection(many=True,max_length=5,required=False)
+    files=FileSelection(many=True,max_length=10,required=False)
 
 
 def scoped(user):
@@ -45,6 +62,16 @@ def image_json(image,admin=False):
     return {'id':str(image.pk),'caption':image.caption,'url':f'/api/v1/{"admin" if admin else "portal"}/content/images/{image.pk}'}
 
 
+def file_json(item,admin=False):
+    return {
+        'id':str(item.pk),
+        'name':item.name,
+        'size':item.size,
+        'media_type':item.media_type,
+        'url':f'/api/v1/{"admin" if admin else "portal"}/content/files/{item.pk}',
+    }
+
+
 def article_json(article,admin=False,detail=False):
     result={'id':str(article.pk),'kind':article.kind,'title':article.title,'status':article.status,'pinned':article.pinned,
         'sort_order':article.sort_order,'company_id':str(article.company_id) if article.company_id else None,'company':article.company.code if article.company_id else '전체 직원',
@@ -52,6 +79,7 @@ def article_json(article,admin=False,detail=False):
     if detail:
         result['body']=article.body
         result['images']=[image_json(i,admin) for i in article.images.filter(active=True).order_by('position','created_at')]
+        result['files']=[file_json(f,admin) for f in article.files.filter(active=True).order_by('position','created_at')]
     else:result['summary']=article.body[:140]
     return result
 
@@ -87,8 +115,12 @@ def articles(request,admin=False):
     if query:qs=qs.filter(Q(title__icontains=query)|Q(body__icontains=query))
     if admin and request.query_params.get('status'):
         status=request.query_params['status']
-        if status not in ('DRAFT','PUBLISHED','ARCHIVED'):raise ValidationError('게시 상태를 확인하세요.')
-        qs=qs.filter(status=status)
+        if status=='ACTIVE':
+            qs=qs.filter(status__in=['DRAFT','PUBLISHED'])
+        elif status in ('DRAFT','PUBLISHED','ARCHIVED'):
+            qs=qs.filter(status=status)
+        else:
+            raise ValidationError('게시 상태를 확인하세요.')
     return paginate(request,qs.select_related('company').order_by('-pinned','sort_order','-published_at','-updated_at','id'),lambda a:article_json(a,admin))
 
 
@@ -102,7 +134,17 @@ def article_detail(request,article_id,admin=False):
     payload=parse(request.data)
     with transaction.atomic():
         article=get_object_or_404(PortalArticle.objects.select_for_update(),pk=article_id)
+        was_published=(article.status=='PUBLISHED')
         if payload.get('expected_version')!=article.version:raise ValidationError('다른 관리자가 글을 수정했습니다. 다시 열어 최신 내용을 확인하세요.')
+        if request.method=='DELETE' and (payload.get('permanent') or request.query_params.get('permanent')=='1'):
+            file_refs=[(i.file.storage,i.file.name) for i in article.images.all()]+[(f.file.storage,f.file.name) for f in article.files.all()]
+            article_pk=str(article.pk);article_title=article.title
+            event(request.user,article,'content.deleted',{'title':article_title})
+            article.delete()
+            for storage,name in file_refs:
+                if name:
+                    transaction.on_commit(lambda storage=storage,name=name:storage.delete(name),robust=True)
+            return Response({'data':{'id':article_pk,'deleted':True}})
         if request.method=='DELETE':article.status='ARCHIVED'
         else:
             if 'company_id' in payload:article.company=get_object_or_404(Company,pk=payload['company_id'],active=True) if payload['company_id'] else None
@@ -116,15 +158,30 @@ def article_detail(request,article_id,admin=False):
                 article.images.exclude(pk__in=ids).update(active=False)
                 for position,item in enumerate(selected):
                     image=images[item['id']];image.active=True;image.position=position;image.caption=item['caption'];image.save(update_fields=['active','position','caption'])
+            if 'files' in payload:
+                selected=payload['files'];fids=[f['id'] for f in selected]
+                if len(fids)!=len(set(fids)):raise ValidationError('동일 파일을 중복 첨부할 수 없습니다.')
+                files_map={f.pk:f for f in article.files.filter(pk__in=fids)}
+                if len(files_map)!=len(fids):raise ValidationError('해당 글에 업로드한 파일만 첨부할 수 있습니다.')
+                article.files.exclude(pk__in=fids).update(active=False)
+                for position,item in enumerate(selected):
+                    rec=files_map[item['id']];rec.active=True;rec.position=position;rec.save(update_fields=['active','position'])
             if article.status=='PUBLISHED':
-                if not article.title.strip() or (not article.body.strip() and not article.images.filter(active=True).exists()):raise ValidationError('제목과 본문 또는 이미지를 입력한 뒤 게시하세요.')
+                if not article.title.strip() or (not article.body.strip() and not article.images.filter(active=True).exists() and not article.files.filter(active=True).exists()):raise ValidationError('제목과 본문, 이미지 또는 첨부파일을 입력한 뒤 게시하세요.')
                 if not article.published_at:article.published_at=timezone.now()
         article.version+=1;article.updated_by=request.user;article.updated_at=timezone.now();article.save()
         event(request.user,article,'content.archived' if request.method=='DELETE' else 'content.updated',{'status':article.status,'version':article.version})
+        if request.method!='DELETE' and article.kind=='NOTICE' and article.status=='PUBLISHED' and not was_published:
+            event(request.user,article,'content.notice_published',{'title':article.title,'summary':(article.body or '').strip()[:140]})
         if request.method!='DELETE' and 'images' in payload:
             keep=[i['id'] for i in payload['images']]
             for image in list(article.images.exclude(pk__in=keep)):
                 storage=image.file.storage;name=image.file.name;image.delete()
+                transaction.on_commit(lambda storage=storage,name=name:storage.delete(name),robust=True)
+        if request.method!='DELETE' and 'files' in payload:
+            keep=[f['id'] for f in payload['files']]
+            for rec in list(article.files.exclude(pk__in=keep)):
+                storage=rec.file.storage;name=rec.file.name;rec.delete()
                 transaction.on_commit(lambda storage=storage,name=name:storage.delete(name),robust=True)
     return Response({'data':article_json(article,True,True)})
 
@@ -169,6 +226,50 @@ def image_file(request,image_id,admin=False):
         from rest_framework.exceptions import NotFound
         raise NotFound()
     response=FileResponse(image.file.open('rb'),content_type='image/webp',filename='article-image.webp')
+    response['Cache-Control']='private, no-store';response['X-Content-Type-Options']='nosniff';return response
+
+
+@api_view(['POST'])
+def upload_file(request,article_id):
+    require_admin(request.user)
+    upload=request.FILES.get('file')
+    if not upload or not (0<upload.size<=MAX_ARTICLE_FILE_SIZE):
+        raise ValidationError('비어 있지 않은 100MB 이하 파일을 선택하세요.')
+    name=PurePath((upload.name or 'file').replace('\\','/')).name
+    if len(name)>255:raise ValidationError('파일명은 255자 이하여야 합니다.')
+    ext=name.rsplit('.',1)[-1].lower() if '.' in name else ''
+    if ext not in ALLOWED_ARTICLE_EXTENSIONS:
+        raise ValidationError('지원하지 않는 파일 형식입니다. (문서/이미지/PDF/압축파일 가능)')
+    hasher=hashlib.sha256()
+    for chunk in upload.chunks():
+        hasher.update(chunk)
+    upload.seek(0)
+    media_type=mimetypes.guess_type(name)[0] or 'application/octet-stream'
+    path=None
+    try:
+        with transaction.atomic():
+            article=get_object_or_404(PortalArticle.objects.select_for_update(),pk=article_id)
+            try:version=int(request.data.get('expected_version','0'))
+            except (ValueError,TypeError):raise ValidationError('게시글 버전을 확인하세요.')
+            if version!=article.version:raise ValidationError('글이 변경되었습니다. 다시 열어주세요.')
+            if article.files.count()>=10:raise ValidationError('첨부파일은 최대 10개까지 등록할 수 있습니다.')
+            record=PortalArticleAttachment(article=article,name=name,media_type=media_type[:120],size=upload.size,checksum=hasher.hexdigest())
+            record.file.save(name,upload,save=False);path=record.file.name;record.save()
+            event(request.user,article,'content.file_uploaded',{'file_id':str(record.pk),'name':name})
+    except Exception:
+        if path:PortalArticleAttachment._meta.get_field('file').storage.delete(path)
+        raise
+    return Response({'data':file_json(record,True)},status=201)
+
+
+@api_view(['GET'])
+def download_file(request,file_id,admin=False):
+    if admin:require_admin(request.user)
+    rec=get_object_or_404(PortalArticleAttachment.objects.select_related('article'),pk=file_id)
+    if not admin and (not rec.active or not scoped(request.user).filter(pk=rec.article_id).exists()):
+        from rest_framework.exceptions import NotFound
+        raise NotFound()
+    response=FileResponse(rec.file.open('rb'),content_type=rec.media_type or 'application/octet-stream',as_attachment=True,filename=rec.name)
     response['Cache-Control']='private, no-store';response['X-Content-Type-Options']='nosniff';return response
 
 

@@ -114,22 +114,100 @@ class DirectoryAccessTests(TestCase):
         self.user.refresh_from_db();self.assertNotEqual(old,self.user.password);self.assertFalse(self.user.has_usable_password())
         self.assertEqual(AccessNotice.objects.get().kind,'password_reset')
         self.assertNotIn('A-strong',json.dumps(list(AuditEvent.objects.values('data'))))
-    def test_groupware_period_never_falls_back_to_auto_grant(self):
-        self.assertEqual(period({'document':{'docBodyContent':'날짜 없음'}})[:2],(None,None))
-        start,end,reason=period({'document':{'docBodyContent':'요청 기간 2026-11-16 ~ 2026-11-20'}})
+    def test_groupware_period_parsing_and_default_fallback(self):
+        comp=date(2026,11,10)
+        s1,e1,r1=period({'document':{'docBodyContent':'날짜 없음'}},completed_date=comp)
+        self.assertEqual((s1,e1),(comp,comp+timedelta(days=30)));self.assertIn('기본기간',r1)
+        start,end,reason=period({'document':{'docBodyContent':'요청 기간 2026-11-16 ~ 2026-11-20'}},completed_date=comp)
         self.assertEqual((start,end),(date(2026,11,16),date(2026,11,20)));self.assertEqual(reason,'')
-        self.assertIsNone(period({'document':{'docBodyContent':'요청 기간 2026-11-20 ~ 2026-11-16'}})[0])
+        s2,e2,r2=period({'document':{'docBodyContent':'요청 기간 2026-11-25'}},completed_date=comp)
+        self.assertEqual((s2,e2),(comp,date(2026,11,25)));self.assertIn('부분 파싱',r2)
+        s3,e3,_=period({'document':{'draftedAt':'2026-11-01T00:00:00','docBodyContent':'작성 2026-11-01 기간 2026-11-12 ~ 2026-11-18'}},completed_date=comp)
+        self.assertEqual((s3,e3),(date(2026,11,12),date(2026,11,18)))
+        s4,e4,_=period({'document':{'docBodyContent':'요청 기간 2026-11-20 ~ 2026-11-16'}},completed_date=comp)
+        self.assertEqual((s4,e4),(comp,comp+timedelta(days=30)))
     def test_approval_requires_explicit_account_review_and_deduplicates(self):
         item=VpnApproval.objects.create(document_id='document-1',starts_on=access.local_today(),expires_on=access.local_today()+timedelta(days=5),drafter='사용자')
         payload={'action':'approve','document_id':item.pk,'expected_version':item.version,'employee_id':str(self.employee.pk)}
         self.assertEqual(self.request(api.approvals,'post',payload).status_code,200)
         self.assertEqual(DirectoryLease.objects.get().uid,'worker')
         self.assertEqual(self.request(api.approvals,'post',payload).status_code,400)
-    def test_approval_does_not_bridge_disjoint_periods(self):
-        self.lease(starts_on=date(2026,1,1),expires_on=date(2026,1,5))
-        item=VpnApproval.objects.create(document_id='document-1',starts_on=date(2026,2,1),expires_on=date(2026,2,5))
+    def test_approval_extends_existing_lease_min_max(self):
+        today=access.local_today()
+        self.lease(starts_on=today,expires_on=today+timedelta(days=5))
+        item=VpnApproval.objects.create(document_id='document-1',starts_on=today+timedelta(days=20),expires_on=today+timedelta(days=25))
         payload={'action':'approve','document_id':item.pk,'expected_version':1,'employee_id':str(self.employee.pk)}
-        self.assertEqual(self.request(api.approvals,'post',payload).status_code,400)
+        self.assertEqual(self.request(api.approvals,'post',payload).status_code,200)
+        lease=DirectoryLease.objects.get(uid='worker')
+        self.assertEqual((lease.starts_on,lease.expires_on),(today,today+timedelta(days=25)))
+    def test_always_group_auto_permanent_and_immediate_apply(self):
+        @contextmanager
+        def connected():yield Mock()
+        with patch('operations.directory_access.connection',connected),patch('operations.directory_access.membership',return_value=True) as member:
+            r=self.request(api.leases,'post',{'employee_id':str(self.employee.id),'group':'00. VPN_User_Always','starts_on':str(access.local_today())})
+        self.assertEqual(r.status_code,201);self.assertTrue(r.data['data']['permanent']);self.assertEqual(r.data['data']['sync_state'],'synced')
+        self.assertTrue(member.call_args.kwargs['desired'])
+    def test_expiry_process_removes_group_and_disables_description(self):
+        l=self.lease(expires_on=access.local_today()-timedelta(days=1),starts_on=access.local_today()-timedelta(days=8),observed_member=True)
+        conn=Mock();conn.modify.return_value=True
+        @contextmanager
+        def connected():yield conn
+        row={'dn':'uid=worker,cn=users,dc=test','attributes':{'uid':['worker'],'entryUUID':['id-1']}}
+        with patch('operations.directory_access.connection',connected),patch('operations.directory_access.membership',return_value=False),patch('operations.directory_access.lookup',return_value=row):
+            report=access.process_leases(apply=True)
+        self.assertEqual(report['expired'],1)
+        self.assertEqual(conn.modify.call_args.args[1]['description'][0][1],[f'DISABLED-{access.local_today().isoformat()}'])
+    def test_gw_sync_auto_matches_applies_and_sends_emails(self):
+        from django.core import mail
+        from django.core.mail import get_connection
+        from .vpn_groupware import sync_approvals
+        today=access.local_today()
+        docs=[{'id':'gw-1','formName':'VPN 신청서','apprStatus':'APPROVAL','docStatus':'COMPLETE','drafterName':'사용자','docNum':'DOC-99','completedAt':str(today)}]
+        detail={'document':{'docBodyContent':f'요청 기간 {today} ~ {today+timedelta(days=5)}'}}
+        @contextmanager
+        def connected():yield Mock()
+        with override_settings(ITAM_MAIL={'ENABLED':'1','FROM_EMAIL':'support@example.test'},ITAM_ACCESS={'VPN_WRITE_ENABLED':'1','ADMIN_NOTIFY_EMAIL':'admin@example.test'}):
+            with patch('operations.vpn_groupware.get_session',return_value='cookie'),patch('operations.vpn_groupware.api',side_effect=[docs,detail]),patch('operations.directory_access.connection',connected),patch('operations.directory_access.membership',return_value=True),patch('operations.ticket_mail.smtp',side_effect=lambda:get_connection('django.core.mail.backends.locmem.EmailBackend')):
+                dry=sync_approvals(self.admin,dry_run=True)
+                self.assertEqual(dry['created'],1);self.assertFalse(DirectoryLease.objects.exists())
+            with patch('operations.vpn_groupware.get_session',return_value='cookie'),patch('operations.vpn_groupware.api',side_effect=[docs,detail]),patch('operations.directory_access.connection',connected),patch('operations.directory_access.membership',return_value=True),patch('operations.ticket_mail.smtp',side_effect=lambda:get_connection('django.core.mail.backends.locmem.EmailBackend')):
+                report=sync_approvals(self.admin,dry_run=False)
+        self.assertEqual(report['created'],1)
+        self.assertEqual(VpnApproval.objects.get(pk='gw-1').status,'applied')
+        self.assertTrue(DirectoryLease.objects.filter(uid='worker',group='01. VPN_User_Period').exists())
+        self.assertEqual(len(mail.outbox),2)
+        self.assertIn('admin@example.test',mail.outbox[1].cc)
+    def test_expiry_html_email_cc_admin(self):
+        from django.core import mail
+        from django.core.mail import get_connection
+        l=self.lease(sync_state='synced',observed_member=True,expires_on=access.local_today()+timedelta(days=1))
+        with override_settings(ITAM_MAIL={'ENABLED':'1','FROM_EMAIL':'support@example.test'},ITAM_ACCESS={'VPN_WRITE_ENABLED':'1','ADMIN_NOTIFY_EMAIL':'admin@example.test'}):
+            with patch('operations.ticket_mail.smtp',side_effect=lambda:get_connection('django.core.mail.backends.locmem.EmailBackend')):
+                access.process_leases(True);self.assertEqual(access.notify()['sent'],1)
+        self.assertIn('D-1',mail.outbox[-1].subject);self.assertIn('admin@example.test',mail.outbox[-1].cc)
+    def test_group_and_account_crud_api(self):
+        conn=Mock();conn.result={'result':0};conn.add.return_value=True;conn.delete.return_value=True
+        conn.response=[{'type':'searchResEntry','dn':'cn=00. VPN_User_Always,cn=groups,dc=test','attributes':{'cn':['00. VPN_User_Always'],'gidNumber':['1001000']}}]
+        @contextmanager
+        def connected():yield conn
+        with patch('operations.directory_access.connection',connected):
+            r=self.request(api.groups_view,'post',{'group_name':'04. Dev_Team','group_type':'period'})
+            self.assertEqual(r.status_code,201)
+            self.assertIn('04. Dev_Team',access.groups());self.assertIn('04. Dev_Team',access.period_groups())
+            r2=self.request(api.groups_view,'delete',{'group_name':'04. Dev_Team'})
+            self.assertEqual(r2.status_code,200)
+            self.assertNotIn('04. Dev_Team',access.groups())
+        conn2=Mock();conn2.result={'result':0};conn2.add.return_value=True;conn2.delete.return_value=True
+        conn2.response=[{'type':'searchResEntry','dn':'uid=existing,cn=users,dc=test','attributes':{'uid':['existing'],'uidNumber':['1001005']}}]
+        @contextmanager
+        def connected2():yield conn2
+        with patch('operations.directory_access.connection',connected2),patch('operations.directory_access.lookup',return_value={'dn':'uid=newuser,cn=users,dc=test','attributes':{'uid':['newuser'],'entryUUID':['uuid-new']}}):
+            rc=self.request(api.accounts,'post',{'uid':'newuser','password':'Password123!','name':'신규자','mail':'new@example.test'})
+            self.assertEqual(rc.status_code,201)
+            self.assertTrue(Employee.objects.filter(directory_uid='newuser',active=True).exists())
+            rd=self.request(api.accounts,'delete',{'uid':'newuser'})
+            self.assertEqual(rd.status_code,200)
+            self.assertFalse(Employee.objects.get(directory_uid='newuser').active)
     def test_legacy_preview_apply_idempotent_and_unmapped_preserved(self):
         with tempfile.TemporaryDirectory() as folder:
             file=Path(folder)/'leases.csv';file.write_text('username,group_name,start_date,expire_date,description\nworker,01. VPN_User_Period,2026-11-01,2026-11-30,test\nunknown,00. VPN_User_Always,2026-01-01,9999-12-31,test\n',encoding='utf-8-sig')

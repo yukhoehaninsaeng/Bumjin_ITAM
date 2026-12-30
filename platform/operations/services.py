@@ -13,6 +13,7 @@ from .models import (
     Employee,
     IdempotencyRecord,
     MaintenanceContract,
+    ServiceCatalogItem,
     SupportTeam,
     Ticket,
     TicketMessage,
@@ -109,22 +110,91 @@ def create_ticket(user, payload, key, *, portal):
         )
         if len(files) != len(set(map(str, attachment_ids))) or len(files) > 5:
             raise ValidationError("첨부파일을 확인하세요.")
+    from zoneinfo import ZoneInfo
+    from .models import Company
+    from .runtime_settings import (
+        display_timezone,
+        resolve_ticket_category,
+        ticket_numbering,
+    )
+    from .itsm_services import apply_routing_rules, create_ticket_approvals, validate_catalog_payload
+
+    catalog_item = None
+    catalog_data = {}
+    ticket_type = payload["type"]
+    ticket_priority = "NORMAL"
+    if payload.get("catalog_item_id"):
+        catalog_item = ServiceCatalogItem.objects.filter(
+            pk=payload["catalog_item_id"], is_active=True
+        ).first()
+        if not catalog_item:
+            raise ValidationError({"catalog_item_id": "유효한 서비스 카탈로그 항목이 아닙니다."})
+        catalog_data = validate_catalog_payload(catalog_item, payload.get("catalog_data"))
+        ticket_type = "REQUEST"
+        ticket_priority = catalog_item.default_priority
+        if catalog_item.team and catalog_item.team.active and catalog_item.team.companies.filter(pk=requester.company_id).exists():
+            team = catalog_item.team
+
+    cat_key = catalog_item.category if catalog_item else payload.get("category", "SW")
+    cat_info = resolve_ticket_category(cat_key) or {
+        "code": "SW",
+        "name": "소프트웨어",
+        "default_priority": "",
+    }
+    if not catalog_item and cat_info.get("default_priority"):
+        ticket_priority = cat_info["default_priority"]
+    prefix = cat_info["code"]
+    numbering = ticket_numbering()
+    sep = numbering["separator"]
+    df = numbering["date_format"]
+    digits = numbering["seq_digits"]
+    local_now = timezone.now().astimezone(ZoneInfo(display_timezone()))
+    if df == "YYYYMMDD":
+        date_part = local_now.strftime("%Y%m%d")
+    elif df == "YYMMDD":
+        date_part = local_now.strftime("%y%m%d")
+    elif df == "YYYYMM":
+        date_part = local_now.strftime("%Y%m")
+    else:
+        date_part = ""
+    day_prefix = f"{prefix}{sep}{date_part}{sep}" if date_part else f"{prefix}{sep}"
+    Company.objects.select_for_update().filter(pk=requester.company_id).first()
+    existing_numbers = Ticket.objects.filter(ticket_number__startswith=day_prefix).values_list(
+        "ticket_number", flat=True
+    )
+    max_seq = max(
+        (
+            int(num[len(day_prefix) :])
+            for num in existing_numbers
+            if num[len(day_prefix) :].isdigit()
+        ),
+        default=0,
+    )
+    generated_number = f"{day_prefix}{max_seq + 1:0{digits}d}"
     ticket = Ticket.objects.create(
         sequence=TicketSequence.objects.create(),
+        ticket_number=generated_number,
         company=requester.company,
         requester=requester,
         created_by=user,
         team=team,
         title=payload["title"].strip(),
         body=payload["body"].strip(),
-        type=payload["type"],
-        category=payload["category"],
+        type=ticket_type,
+        category=prefix,
+        priority=ticket_priority,
+        catalog_item=catalog_item,
+        catalog_data=catalog_data,
         requester_snapshot={
             "name": requester.name,
             "organization": requester.organization.name,
             "company": requester.company.code,
         },
     )
+    if catalog_item:
+        create_ticket_approvals(ticket, catalog_item)
+    else:
+        apply_routing_rules(ticket)
     ticket.assets.set(assets)
     if files:
         Attachment.objects.filter(pk__in=[f.pk for f in files]).update(ticket=ticket)
@@ -182,9 +252,9 @@ def transition_ticket(user, ticket_id, version, status, reason, *, portal):
         raise ValidationError({"reason": "처리 내용 또는 사유를 입력하세요."})
     allowed = {
         "NEW": ["IN_PROGRESS", "CANCELLED"],
-        "IN_PROGRESS": ["WAITING_REQUESTER", "WAITING_VENDOR", "RESOLVED", "CANCELLED"],
-        "WAITING_REQUESTER": ["IN_PROGRESS", "RESOLVED", "CANCELLED"],
-        "WAITING_VENDOR": ["IN_PROGRESS", "RESOLVED", "CANCELLED"],
+        "IN_PROGRESS": ["WAITING_REQUESTER", "WAITING_VENDOR", "RESOLVED", "CLOSED", "CANCELLED"],
+        "WAITING_REQUESTER": ["IN_PROGRESS", "RESOLVED", "CLOSED", "CANCELLED"],
+        "WAITING_VENDOR": ["IN_PROGRESS", "RESOLVED", "CLOSED", "CANCELLED"],
         "RESOLVED": ["CLOSED", "IN_PROGRESS"],
         "CLOSED": ["IN_PROGRESS"],
         "CANCELLED": [],
@@ -196,7 +266,9 @@ def transition_ticket(user, ticket_id, version, status, reason, *, portal):
         or (ticket.status in ["RESOLVED", "CLOSED"] and status == "IN_PROGRESS")
     ):
         raise PermissionDenied("직원은 해결 확인 또는 재개만 할 수 있습니다.")
-    if status in ["IN_PROGRESS", "WAITING_REQUESTER", "WAITING_VENDOR", "RESOLVED"]:
+    if status in ["IN_PROGRESS", "WAITING_REQUESTER", "WAITING_VENDOR", "RESOLVED"] or (
+        not portal and status == "CLOSED"
+    ):
         if (
             not ticket.assignee_id
             or not tickets_visible(ticket.assignee).filter(pk=ticket.pk).exists()
@@ -207,7 +279,7 @@ def transition_ticket(user, ticket_id, version, status, reason, *, portal):
     ticket.version += 1
     ticket.resolved_at = (
         timezone.now()
-        if status == "RESOLVED"
+        if status == "RESOLVED" or (status == "CLOSED" and not ticket.resolved_at)
         else (None if status == "IN_PROGRESS" else ticket.resolved_at)
     )
     ticket.closed_at = timezone.now() if status == "CLOSED" else None
@@ -220,7 +292,7 @@ def transition_ticket(user, ticket_id, version, status, reason, *, portal):
         action="ticket.transitioned",
         data={"before": before, "after": status},
     )
-    enqueue(ticket, "status", user)
+    enqueue(ticket, "closed" if status == "CLOSED" else "status", user)
     return ticket
 
 
@@ -524,14 +596,63 @@ def update_maintenance_contract(user, contract_id, payload):
 
 
 @transaction.atomic
-def add_ticket_message(user, ticket_id, body, *, portal=False, internal=False, source="web"):
+def add_ticket_message(
+    user,
+    ticket_id,
+    body,
+    *,
+    portal=False,
+    internal=False,
+    source="web",
+    draft_id=None,
+    attachment_ids=None,
+):
     ticket = tickets_visible(user, portal=portal).select_for_update(of=("self",)).filter(pk=ticket_id).first()
-    if not ticket:raise NotFound()
-    if portal and internal:raise PermissionDenied("직원은 내부 메모를 작성할 수 없습니다.")
-    item = TicketMessage.objects.create(ticket=ticket, author=user, body=body, internal=internal)
-    AuditEvent.objects.create(actor=user, company=ticket.company, ticket=ticket,
-        action="ticket.message_added", data={"internal": internal, "source": source})
+    if not ticket:
+        raise NotFound()
+    if portal and internal:
+        raise PermissionDenied("직원은 내부 메모를 작성할 수 없습니다.")
+    attachment_ids = attachment_ids or []
+    files = []
+    draft = None
+    if draft_id:
+        draft = (
+            UploadDraft.objects.select_for_update()
+            .filter(id=draft_id, owner=user, expires_at__gt=timezone.now())
+            .first()
+        )
+        if not draft or draft.ticket_id:
+            raise Conflict("첨부 초안이 만료되었거나 이미 사용됐습니다.")
+    if attachment_ids:
+        if not draft:
+            raise ValidationError("첨부 초안을 먼저 준비하세요.")
+        files = list(
+            Attachment.objects.select_for_update().filter(
+                id__in=attachment_ids, draft=draft, ticket__isnull=True
+            )
+        )
+        if len(files) != len(set(map(str, attachment_ids))) or len(files) > 5:
+            raise ValidationError("첨부파일을 확인하세요.")
+    cleaned_body = str(body or "").strip()
+    if not cleaned_body and not files:
+        raise ValidationError({"body": "답변 내용이나 첨부파일을 입력하세요."})
+    item = TicketMessage.objects.create(
+        ticket=ticket, author=user, body=cleaned_body, internal=internal
+    )
+    if files:
+        Attachment.objects.filter(pk__in=[f.pk for f in files]).update(ticket=ticket, message=item)
+    if draft:
+        draft.ticket = ticket
+        draft.save(update_fields=["ticket"])
+    AuditEvent.objects.create(
+        actor=user,
+        company=ticket.company,
+        ticket=ticket,
+        action="ticket.message_added",
+        data={"internal": internal, "source": source, "attachments": len(files)},
+    )
     ticket.version += 1
     ticket.save()
-    if not internal:enqueue(ticket, "reply", user)
+    if not internal:
+        enqueue(ticket, "reply", user)
     return item

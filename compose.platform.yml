@@ -26,6 +26,7 @@ services:
     environment:
       DATABASE_URL: postgresql://itam:${PLATFORM_DB_PASSWORD:?Set PLATFORM_DB_PASSWORD}@db:5432/itam
       DJANGO_SECRET_KEY: ${DJANGO_SECRET_KEY:?Set DJANGO_SECRET_KEY}
+      ITAM_SETTINGS_KEY: ${ITAM_SETTINGS_KEY:-}
       ITAM_ALLOWED_HOSTS: ${ITAM_ALLOWED_HOSTS:-localhost,127.0.0.1}
       ITAM_CSRF_ORIGINS: ${ITAM_CSRF_ORIGINS:-}
       ITAM_TRUST_HTTPS_PROXY: ${ITAM_TRUST_HTTPS_PROXY:-0}
@@ -43,6 +44,48 @@ services:
       interval: 30s
       timeout: 5s
       retries: 3
+  worker:
+    build:
+      context: ./platform
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    command: ["python", "manage.py", "process_directory_access", "--apply", "--watch", "--interval", "300"]
+    environment:
+      DATABASE_URL: postgresql://itam:${PLATFORM_DB_PASSWORD:?Set PLATFORM_DB_PASSWORD}@db:5432/itam
+      DJANGO_SECRET_KEY: ${DJANGO_SECRET_KEY:?Set DJANGO_SECRET_KEY}
+      ITAM_SETTINGS_KEY: ${ITAM_SETTINGS_KEY:-}
+    volumes:
+      - platform_files:/data
+    read_only: true
+    tmpfs:
+      - /tmp:size=128m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+  mail_worker:
+    build:
+      context: ./platform
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    command: ["python", "manage.py", "process_ticket_mail", "--watch", "--interval", "60"]
+    environment:
+      DATABASE_URL: postgresql://itam:${PLATFORM_DB_PASSWORD:?Set PLATFORM_DB_PASSWORD}@db:5432/itam
+      DJANGO_SECRET_KEY: ${DJANGO_SECRET_KEY:?Set DJANGO_SECRET_KEY}
+      ITAM_SETTINGS_KEY: ${ITAM_SETTINGS_KEY:-}
+    volumes:
+      - platform_files:/data
+    read_only: true
+    tmpfs:
+      - /tmp:size=128m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
 volumes:
   platform_db:
   platform_files:

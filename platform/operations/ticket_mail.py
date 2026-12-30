@@ -8,7 +8,7 @@ import ssl
 from datetime import timedelta
 from email import policy
 from email.parser import BytesParser
-from email.utils import getaddresses
+from email.utils import formataddr, getaddresses
 from urllib.parse import urlsplit
 from django.conf import settings
 from django.core.mail import EmailMultiAlternatives, get_connection
@@ -41,7 +41,25 @@ def address(user):
     return result
 
 
+def _notify_emails():
+    raw = str(config('NOTIFY_EMAILS', '') or '')
+    emails = []
+    for part in raw.replace(';', ',').split(','):
+        addr = part.strip().lower()
+        if not addr:
+            continue
+        try:
+            validate_email(addr)
+            if addr not in emails:
+                emails.append(addr)
+        except ValidationError:
+            continue
+    return emails
+
+
 def allowed(item):
+    if item.portal is False and item.address in _notify_emails() and policies.tickets_visible(item.recipient, portal=False).filter(pk=item.ticket_id).exists():
+        return True
     return address(item.recipient)==item.address and policies.tickets_visible(item.recipient,portal=item.portal).filter(pk=item.ticket_id).exists()
 
 
@@ -50,45 +68,84 @@ def enqueue(ticket,kind,actor=None):
     recipients=[]
     if ticket.requester.user_id:recipients.append((ticket.requester.user,True))
     if ticket.assignee_id:recipients.append((ticket.assignee,False))
-    elif kind in ('created','reply'):recipients.extend((u,False) for u in ticket.team.members.filter(is_active=True))
+    elif kind in ('created','reply','status','closed'):recipients.extend((u,False) for u in ticket.team.members.filter(is_active=True))
     seen=set()
+    queued=0
+    domain=str(config('FROM_EMAIL')).rsplit('@',1)[-1]
+    if not re.fullmatch(r'[A-Za-z0-9.-]+',domain):domain='itam.invalid'
     for user,portal in recipients:
-        if user.pk in seen or (kind in ('reply','status') and actor and actor.pk==user.pk):continue
+        if user.pk in seen or (kind in ('reply','status','closed') and actor and actor.pk==user.pk):continue
         seen.add(user.pk);email=address(user)
         if email and policies.tickets_visible(user,portal=portal).filter(pk=ticket.pk).exists():
-            domain=str(config('FROM_EMAIL')).rsplit('@',1)[-1]
-            if not re.fullmatch(r'[A-Za-z0-9.-]+',domain):domain='itam.invalid'
             TicketMail.objects.create(ticket=ticket,recipient=user,address=email,portal=portal,kind=kind,
                 message_id='<'+secrets.token_hex(32)+'@'+domain+'>')
+            queued+=1
+    # Also enqueue to shared notification email addresses (if configured).
+    fallback_admin=ticket.assignee or ticket.team.members.filter(is_active=True).first()
+    if fallback_admin:
+        for extra in _notify_emails():
+            if not TicketMail.objects.filter(ticket=ticket,address=extra,kind=kind,state='pending').exists():
+                TicketMail.objects.create(ticket=ticket,recipient=fallback_admin,address=extra,portal=False,kind=kind,
+                    message_id='<'+secrets.token_hex(32)+'@'+domain+'>')
+                queued+=1
+    if queued:
+        dispatch_async()
+
+
+def dispatch_async():
+    import threading
+    def _run():
+        from django.db import close_old_connections
+        try:
+            close_old_connections()
+            dispatch(limit=20)
+        except Exception:
+            pass
+        finally:
+            close_old_connections()
+    transaction.on_commit(lambda: threading.Thread(target=_run,daemon=True).start(),robust=True)
 
 
 def build(item,connection=None):
-    base=str(config('PUBLIC_BASE_URL')).rstrip('/');parsed=urlsplit(base)
-    if (parsed.scheme not in ('http','https') or not parsed.hostname or parsed.username or parsed.password
-        or parsed.path or parsed.query or parsed.fragment or any(c.isspace() for c in base)):
-        raise ValueError('PUBLIC_BASE_URL')
-    if not settings.DEBUG and parsed.scheme!='https':raise ValueError('HTTPS_REQUIRED')
+    base=str(config('PUBLIC_BASE_URL') or '').rstrip('/')
+    if base:
+        parsed=urlsplit(base)
+        if (parsed.scheme not in ('http','https') or not parsed.hostname or parsed.username or parsed.password
+            or parsed.path or parsed.query or parsed.fragment or any(c.isspace() for c in base)):
+            raise ValueError('PUBLIC_BASE_URL')
+        if not settings.DEBUG and parsed.scheme!='https':raise ValueError('HTTPS_REQUIRED')
     ticket=item.ticket
-    title={'created':'문의가 접수되었습니다.','assigned':'티켓이 담당자에게 배정되었습니다.',
-        'reply':'문의에 새 답변이 등록되었습니다.','status':'문의 처리 상태가 변경되었습니다.'}[item.kind]
-    url=base+('/portal/requests' if item.portal else '/admin/tickets')+'?ticket='+str(ticket.id)
+    title={
+        'created':'문의가 접수되었습니다.',
+        'assigned':'티켓이 담당자에게 배정되었습니다.',
+        'reply':'문의에 새 답변이 등록되었습니다.',
+        'status':'문의 처리 상태가 변경되었습니다.',
+        'closed':'문의(티켓)가 종료되었습니다.',
+    }.get(item.kind,'문의 처리 내역이 업데이트되었습니다.')
+    url=(base+('/portal/requests' if item.portal else '/admin/tickets')+'?ticket='+str(ticket.id)) if base else ''
     label='내 문의 바로가기' if item.portal else '티켓 바로가기'
     summary=f'{title}\n번호: {ticket.number}\n제목: {ticket.title}\n담당자: {ticket.assignee.get_username() if ticket.assignee_id else "미배정"}\n상태: {ticket.get_status_display()}'
     guidance='이 메일에 답장하면 공개 답글로 등록됩니다. 아래 구분선 위에 새 내용만 작성하세요. 첨부는 문의 화면에서 등록하세요.' if enabled('INBOUND_ENABLED') else '답변은 문의 화면에서 작성하세요.'
-    sender=str(config('FROM_EMAIL'));reply=str(config('REPLY_ADDRESS',sender))
+    sender=str(config('FROM_EMAIL'));reply=str(config('REPLY_ADDRESS',sender) or sender)
     validate_email(sender);validate_email(reply)
-    message=EmailMultiAlternatives(subject=f'[{ticket.number}] {title}',body=summary+'\n\n'+label+': '+url+'\n\n'+guidance+'\n--- ITAM 원본 알림 ---',
-        from_email=sender,to=[item.address],reply_to=[reply],connection=connection,
+    from_name=str(config('FROM_NAME','') or '').strip()
+    from_header=formataddr((from_name,sender)) if from_name else sender
+    link_line=f'\n\n{label}: {url}' if url else ''
+    link_html=f'<p><a style="display:inline-block;background:#dd254c;color:white;padding:14px 20px;text-decoration:none;border-radius:6px" href="{escape(url)}">{label}</a></p>' if url else ''
+    message=EmailMultiAlternatives(subject=f'[{ticket.number}] {title}',body=summary+link_line+'\n\n'+guidance+'\n--- ITAM 원본 알림 ---',
+        from_email=from_header,to=[item.address],reply_to=[reply],connection=connection,
         headers={'Message-ID':item.message_id,'Auto-Submitted':'auto-generated','X-Auto-Response-Suppress':'All'})
-    message.attach_alternative('<div style="font-family:Arial,sans-serif;max-width:600px;padding:24px"><h2>'+str(escape(title))+'</h2><p style="white-space:pre-line">'+str(escape(summary))+'</p><p><a style="display:inline-block;background:#dd254c;color:white;padding:14px 20px;text-decoration:none;border-radius:6px" href="'+str(escape(url))+'">'+label+'</a></p><p>'+str(escape(guidance))+'</p><hr>--- ITAM 원본 알림 ---</div>','text/html')
+    message.attach_alternative('<div style="font-family:Arial,sans-serif;max-width:600px;padding:24px"><h2>'+str(escape(title))+'</h2><p style="white-space:pre-line">'+str(escape(summary))+'</p>'+link_html+'<p>'+str(escape(guidance))+'</p><hr>--- ITAM 원본 알림 ---</div>','text/html')
     return message
 
 
 def smtp():
     tls=enabled('SMTP_USE_TLS');secure=enabled('SMTP_USE_SSL')
-    if tls==secure or not config('SMTP_HOST'):raise ValueError('SMTP_CONFIGURATION')
-    return get_connection('django.core.mail.backends.smtp.EmailBackend',host=config('SMTP_HOST'),port=int(config('SMTP_PORT','587')),
-        username=config('SMTP_USER'),password=config('SMTP_PASSWORD'),use_tls=tls,use_ssl=secure,timeout=20)
+    if (tls and secure) or not config('SMTP_HOST'):raise ValueError('SMTP_CONFIGURATION')
+    user=config('SMTP_USER') or None
+    pw=config('SMTP_PASSWORD') or None
+    return get_connection('django.core.mail.backends.smtp.EmailBackend',host=config('SMTP_HOST'),port=int(config('SMTP_PORT','25') or 25),
+        username=user,password=pw,use_tls=tls,use_ssl=secure,timeout=20)
 
 
 def dispatch(limit=50):

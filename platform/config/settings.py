@@ -56,11 +56,18 @@ if os.environ.get("ITAM_DEV_SQLITE") == "1":
         "default": {"ENGINE": "django.db.backends.sqlite3", "NAME": BASE_DIR / "dev.sqlite3"}
     }
 else:
+    from urllib.parse import parse_qs
+
     url = urlsplit(os.environ.get("DATABASE_URL", ""))
     if url.scheme not in ("postgres", "postgresql") or not url.hostname or not url.path.strip("/"):
         raise ImproperlyConfigured(
             "Set a PostgreSQL DATABASE_URL or explicitly opt into ITAM_DEV_SQLITE=1."
         )
+    db_options = {}
+    qs = parse_qs(url.query)
+    sslmode = (qs.get("sslmode", [""])[0] or os.environ.get("ITAM_DB_SSLMODE", "")).strip()
+    if sslmode:
+        db_options["sslmode"] = sslmode
     DATABASES = {
         "default": {
             "ENGINE": "django.db.backends.postgresql",
@@ -70,8 +77,10 @@ else:
             "HOST": url.hostname,
             "PORT": url.port or 5432,
             "CONN_MAX_AGE": 60,
+            **({"OPTIONS": db_options} if db_options else {}),
         }
     }
+
 AUTHENTICATION_BACKENDS = ["operations.auth.DirectoryBackend", "operations.auth.LocalBackend"]
 AUTH_PASSWORD_VALIDATORS = [
     {"NAME": "django.contrib.auth.password_validation.UserAttributeSimilarityValidator"},
@@ -104,6 +113,10 @@ USE_TZ = True
 STATIC_URL = "/static/"
 STATIC_ROOT = Path(os.environ.get("ITAM_STATIC_ROOT", BASE_DIR / "staticfiles"))
 MEDIA_ROOT = Path(os.environ.get("ITAM_MEDIA_ROOT", BASE_DIR / "private-files"))
+_settings_key_file = BASE_DIR / ".settings.key"
+ITAM_SETTINGS_KEY = os.environ.get("ITAM_SETTINGS_KEY", "") or (
+    _settings_key_file.read_text(encoding="utf-8").strip() if _settings_key_file.exists() else ""
+)
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 DATA_UPLOAD_MAX_MEMORY_SIZE = 1024 * 1024
 FILE_UPLOAD_MAX_MEMORY_SIZE = 1024 * 1024
